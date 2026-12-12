@@ -16,8 +16,9 @@ import (
 func TestMediaDetailExposesFolderDeletion(t *testing.T) {
 	srv, root := libraryFixture(t, "Series/film.mp4", "Series/photo.jpg", "loose.mp4")
 	type detail struct {
-		FolderID  string
-		CanDelete bool
+		FolderID           string
+		CanDelete          bool
+		DeleteCodeRequired bool
 	}
 	for _, name := range []string{"Series/film.mp4", "Series/photo.jpg"} {
 		path := "/api/media/" + index.NewID(root, name)
@@ -31,7 +32,7 @@ func TestMediaDetailExposesFolderDeletion(t *testing.T) {
 		}
 	}
 	loose := decodeLibraryResponse[detail](t, localLibraryRequest(srv, "GET", "/api/media/"+index.NewID(root, "loose.mp4"), ""))
-	if loose.CanDelete {
+	if loose.FolderID != "" || loose.CanDelete || loose.DeleteCodeRequired {
 		t.Fatal("the configured library root cannot be renamed from a media detail")
 	}
 }

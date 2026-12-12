@@ -37,8 +37,10 @@ var streamMIME = map[string]string{
 // handleStream 直链播放（http.ServeContent 原生支持 Range/206/断点）。
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	trace := s.playbackTrace(r, id)
 	abs, m, err := s.store.ResolveMedia(id)
 	if err != nil {
+		trace.logf("event=direct_http status=404 reason=media_missing")
 		errJSON(w, http.StatusNotFound, "媒体不存在")
 		return
 	}
@@ -47,23 +49,42 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer endRead()
+	ext := m.Ext
+	if token := r.PathValue("token"); token != "" {
+		copy, ok := s.compat.readyItem(id, abs)
+		if !ok || token != copy.Token {
+			errJSON(w, http.StatusNotFound, "兼容版不可用")
+			return
+		}
+		abs, ext = copy.outputPath(), ".mp4"
+	}
 	f, err := os.Open(abs)
 	if err != nil {
+		trace.logf("event=direct_http status=404 reason=file_open_failed")
 		errJSON(w, http.StatusNotFound, "文件无法读取（磁盘未挂载？）")
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.IsDir() {
+		trace.logf("event=direct_http status=404 reason=file_unavailable")
 		errJSON(w, http.StatusNotFound, "文件不可用")
 		return
 	}
-	ct := streamMIME[strings.ToLower(m.Ext)]
+	ct := streamMIME[strings.ToLower(ext)]
 	if ct == "" {
 		ct = "application/octet-stream"
 	}
 	w.Header().Set("Content-Type", ct)
-	serveMediaContent(ctx, w, r, m.Name+m.Ext, st.ModTime(), f)
+	if trace.logger == nil {
+		serveMediaContent(ctx, w, r, m.Name+ext, st.ModTime(), f)
+		return
+	}
+	response := &mediaReadResponse{ResponseWriter: w}
+	serveMediaContent(ctx, response, r, m.Name+ext, st.ModTime(), f)
+	if response.status >= 400 || (response.failed && ctx.Err() == nil) {
+		trace.logf("event=direct_http status=%d write_failed=%t", response.status, response.failed)
+	}
 }
 
 // Close the file on cancellation, and unblock a response stalled on a client

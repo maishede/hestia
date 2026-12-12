@@ -43,13 +43,16 @@ async function main() {
     })
     await fallback.route('**/assets/js/vendor/hls.min.js', route => route.abort())
     const id = await mediaId('transcode')
+    await require('./force-hls.cjs')(fallback, id)
     const response = fallback.waitForResponse(r => r.url().endsWith(`/api/media/${id}/transcode`) && r.request().method() === 'POST')
     await fallback.goto(`${base}/#/play/${id}`)
     const session = await (await response).json()
     await fallback.waitForFunction(() => document.querySelector('video')?.src.endsWith('/index.m3u8'), null, { timeout: 15000 })
+    const stopped = fallback.waitForResponse(r => r.request().method() === 'DELETE' &&
+      r.url().endsWith('/api/transcode/' + session.sessionId) && r.ok())
     await fallback.evaluate(() => { location.hash = '#/' })
     await fallback.waitForSelector('.player', { state: 'detached' })
-    await sleep(300)
+    await stopped
     assert.equal((await fetch(`${base}/api/transcode/${session.sessionId}/index.m3u8`)).status, 404)
     await native.close()
     console.log('PASS emulated iOS gesture and native-HLS fallback selection')
@@ -58,6 +61,7 @@ async function main() {
     // to the replacement session so Chromium can verify the resulting intent.
     const recovery = await browser.newContext()
     const recoveryPage = await recovery.newPage()
+    await require('./force-hls.cjs')(recoveryPage, id)
     const startURL = `/api/media/${id}/transcode`
     const mp4 = `${base}/api/media/${await mediaId('direct')}/stream`
     await recoveryPage.addInitScript(replacement => {

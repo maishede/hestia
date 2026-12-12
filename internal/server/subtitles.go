@@ -33,11 +33,18 @@ var vttInlineTime = regexp.MustCompile(`<((?:[0-9]{2,}:)?[0-9]{2}:[0-9]{2}\.[0-9
 func subtitleOffset(r *http.Request) (int64, error) {
 	value := r.URL.Query().Get("offset")
 	if value == "" {
-		return 0, nil
+		value = "0"
 	}
 	seconds, err := strconv.ParseFloat(value, 64)
 	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds > 315360000 {
 		return 0, fmt.Errorf("非法字幕时间偏移")
+	}
+	if raw := r.URL.Query().Get("advance"); raw != "" {
+		v, e := strconv.ParseFloat(raw, 64)
+		if e != nil || math.IsNaN(v) || math.Abs(v) > 30 {
+			return 0, fmt.Errorf("非法字幕时间调节")
+		}
+		seconds += v
 	}
 	return int64(math.Round(seconds * 1000)), nil
 }

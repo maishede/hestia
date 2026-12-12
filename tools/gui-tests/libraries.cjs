@@ -29,16 +29,155 @@ async function openConsole(t, respond, viewport = { width: 620, height: 590 }) {
   return page
 }
 
+test('monitor previews disk cleanup, supports cancellation and renders a local QR', async t => {
+  const state = consoleState()
+  const calls = []
+  const page = await openConsole(t, (action, body) => {
+    if (action === 'monitor') return { load:{ cpu:12, memory:52 }, devices:{ '192.168.1.123':1024 }, jobs:{ sid:'Movie' } }
+    if (action === 'storage') return { Libraries:{ Library:1048576 }, Duplicates:[['A.mp4','B.mp4']], Skipped:0 }
+    if (action === 'cleanup') {
+      calls.push(body)
+      return { Count:1, Bytes:1024, Token:'test', Removed:body.token ? 1 : 0, Failed:0 }
+    }
+    return state
+  })
+  await page.click('#btnAccess')
+  await page.waitForFunction(() => document.querySelector('#accessAddresses img')?.naturalWidth > 100)
+  await page.keyboard.press('Escape')
+  await page.click('#btnMonitor')
+  await page.waitForFunction(() => document.querySelector('#deviceStats').textContent.includes('192.168.1.123'))
+  await page.click('#duplicates')
+  await page.waitForFunction(() => document.querySelector('#spaceReport').textContent.includes('B.mp4'))
+  page.once('dialog', d => d.dismiss())
+  await page.click('#cleanCache')
+  await page.waitForFunction(() => !document.querySelector('#cleanCache').disabled)
+  assert.deepEqual(calls, [{kind:'cache'}])
+  page.once('dialog', d => d.accept())
+  await page.click('#cleanCache')
+  await page.waitForFunction(() => !document.querySelector('#cleanCache').disabled)
+  assert.deepEqual(calls.at(-1), {kind:'cache',token:'test'})
+})
+
 function consoleState() {
   return {
     running: true, localUrl: 'http://127.0.0.1:8081', urls: ['http://192.168.1.10:8081'], activePort: 8081,
-    port: 8081, autoStart: false, ffmpeg: true, ffmpegPath: 'D:\\ffmpeg\\bin\\ffmpeg.exe',
+    port: 8081, autoStart: false, ffmpeg: true, ffprobe: true, ffmpegPath: 'D:\\ffmpeg\\bin\\ffmpeg.exe',
     scanning: false, folders: 876, media: 1273,
     update: { current: '0.4.2', status: 'idle', progress: -1 },
     libs: [{ id: 'one', label: '迅雷下载', path: 'E:\\迅雷下载', enabled: true,
       scanning: false, files: 1273, dirs: 876, lastErr: '' }],
   }
 }
+
+test('the compatibility queue starts on demand without an output folder', async t => {
+  const state = consoleState()
+  const item = { id: 'one', name: 'sample.wmv', status: 'pending' }
+  const queue = { items: [item], active: false, current: '', completed: 0, total: 0, percent: -1 }
+  const calls = []
+  const page = await openConsole(t, action => {
+    calls.push(action)
+    if (action === 'compat/start') {
+      Object.assign(queue, { active: true, total: 1, current: item.name, percent: 25 })
+      item.status = 'running'
+    }
+    if (action.startsWith('compat/')) return { queue }
+    return state
+  })
+  await page.getByRole('button', { name: '兼容队列' }).click()
+  const dialog = page.getByRole('dialog', { name: '兼容队列' })
+  await dialog.getByText('sample.wmv').waitFor()
+  assert.equal(await dialog.getByRole('button', { name: '开始' }).isEnabled(), true)
+  assert.equal(await dialog.getByRole('button', { name: '浏览…' }).count(), 0)
+  assert.equal(calls.includes('compat/start'), false)
+  await dialog.getByRole('button', { name: '开始' }).click()
+  await dialog.getByRole('progressbar').waitFor()
+  assert.equal(await dialog.getByRole('progressbar').getAttribute('value'), '25')
+  await dialog.getByRole('button', { name: '收起' }).click()
+  await page.getByText('兼容转换在后台继续。').waitFor()
+  Object.assign(queue, { active: false, completed: 1 })
+  item.status = 'ready'
+  await page.getByText('本轮兼容转换结束，打开队列查看结果。').waitFor()
+  await page.getByRole('button', { name: '兼容队列' }).click()
+  await dialog.getByText('兼容版已就绪').waitFor()
+})
+
+test('compatibility sizes include only known ready copies and refresh on size changes', async t => {
+  const state = consoleState()
+  const MiB = 1024 ** 2
+  const items = [
+    { id: 'a', name: 'a.mkv', status: 'ready', outputSize: 1024 * MiB, outputName: 'long'.repeat(70) + '.mp4' },
+    { id: 'b', name: 'b.mkv', status: 'ready', outputSize: 512 * MiB },
+    { id: 'c', name: 'c.mkv', status: 'failed', outputSize: MiB },
+    { id: 'd', name: 'd.mkv', status: 'pending', outputSize: MiB },
+    { id: 'e', name: 'e.mkv', status: 'ready' },
+    { id: 'f', name: 'f.mkv', status: 'ready', outputSize: -MiB },
+    { id: 'g', name: 'g.mkv', status: 'ready', outputSize: '1234' },
+  ]
+  const queue = { items, active: false, completed: 0, total: 0, percent: -1 }
+  const page = await openConsole(t, action => action.startsWith('compat/') ? { queue } : state)
+  page.setDefaultTimeout(8000)
+  await page.click('#btnCompat')
+  const rows = page.locator('#compatItems li')
+  const status = page.locator('#compatStatus')
+  await rows.first().waitFor()
+  assert.match(await status.innerText(), /已登记副本大小.*1\.5 GiB/)
+  assert.match(await rows.nth(0).innerText(), /1 GiB/)
+  assert.match(await rows.nth(1).innerText(), /512 MiB/)
+  for (const i of [2, 3]) assert.doesNotMatch(await rows.nth(i).innerText(), /MiB|GiB/)
+  for (const i of [4, 5, 6]) assert.match(await rows.nth(i).innerText(), /—/)
+  assert.ok(await page.locator('#compatItems').evaluate(el => el.scrollWidth <= el.clientWidth))
+  items[1].outputSize = 256 * MiB
+  await rows.nth(1).getByText(/256 MiB/).waitFor()
+  assert.match(await status.innerText(), /1\.25 GiB/)
+  Object.assign(queue, { active: true, current: 'd.mkv', total: 1, percent: 50 })
+  Object.assign(items[3], { status: 'running', outputSize: 99 * MiB })
+  await page.locator('#compatProgress').waitFor()
+  assert.match(await status.innerText(), /1\.25 GiB/)
+  queue.active = false
+  items[3].status = 'ready'
+  items[3].outputSize = 768 * MiB
+  await status.filter({ hasText: '2 GiB' }).waitFor()
+  for (const [language, label] of [['en', 'Registered copy size'], ['ja', '登録済みコピーの合計サイズ']]) {
+    state.language = language
+    await status.filter({ hasText: label }).waitFor()
+    assert.match(await status.innerText(), /2 GiB/)
+  }
+  queue.items = []
+  await rows.first().waitFor({ state: 'detached' })
+  assert.doesNotMatch(await status.innerText(), /GiB|MiB/)
+})
+
+test('GPU can be detected while disabled and reports specific driver issues', async t => {
+  const state = { ...consoleState(), gpuEnabled: false, gpuEncoder: '', gpu: { state: 'untested' } }
+  const driverRequests = []
+  const page = await openConsole(t, (action, body) => {
+    if (action === 'gpu/detect') {
+      state.gpu = { state: 'checked', devices: [
+        { name: 'GeForce RTX 2060', encoder: 'h264_nvenc', status: 'ready' },
+        { name: 'Intel UHD Graphics 630', encoder: 'h264_qsv', status: 'driver' },
+      ] }
+    }
+    if (action === 'gpu/settings') {
+      state.gpuEnabled = body.enabled ?? state.gpuEnabled
+      state.gpuEncoder = body.encoder ?? state.gpuEncoder
+    }
+    if (action === 'gpu/driver') driverRequests.push(body.encoder)
+    return state
+  })
+  await page.getByRole('button', { name: '设置' }).click()
+  const toggle = page.getByRole('switch', { name: 'GPU 加速转码' })
+  assert.equal(await toggle.isChecked(), false)
+  await page.getByRole('button', { name: '检测显卡' }).click()
+  await page.getByText(/RTX 2060.*试编码通过/).waitFor()
+  assert.equal(await toggle.isChecked(), false)
+  await page.getByRole('button', { name: '官方驱动' }).click()
+  await page.waitForFunction(() => document.querySelector('#gpuStatus')?.textContent.includes('关闭'))
+  assert.deepEqual(driverRequests, ['h264_qsv'])
+  await toggle.check()
+  await page.getByText('下次转码将使用 GeForce RTX 2060。').waitFor()
+  await toggle.uncheck()
+  await page.getByText('GPU 加速已关闭。').waitFor()
+})
 
 test('unavailable libraries remain manageable and show recovery guidance', async t => {
   const state = consoleState()

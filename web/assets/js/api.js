@@ -15,7 +15,9 @@ export async function api(path, opts = {}) {
       const j = await res.json()
       if (j?.error) msg = serverMessage(j.error)
     } catch {}
-    throw new Error(msg)
+    const error = new Error(msg)
+    error.status = res.status
+    throw error
   }
   if (res.status === 204) return null
   const ct = res.headers.get('content-type') || ''
@@ -25,8 +27,8 @@ export async function api(path, opts = {}) {
   return j
 }
 
-export function post(path, body) {
-  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body === undefined ? '{}' : JSON.stringify(body) })
+export function post(path, body, headers = {}) {
+  return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: body === undefined ? '{}' : JSON.stringify(body) })
 }
 export function patch(path, body) {
   return api(path, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })

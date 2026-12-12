@@ -72,6 +72,28 @@ type scoredHit struct {
 	score int
 }
 
+func compareHit(a, b scoredHit, sortKey, order string) int {
+	comparison, direction := cmp.Compare(a.score, b.score), "desc"
+	if sortKey == "mtime" {
+		comparison, direction = cmp.Compare(a.item.Mtime, b.item.Mtime), order
+	}
+	return compareSort(comparison, direction, a.item.Name, b.item.Name, a.item.ID, b.item.ID)
+}
+
+// keepBestHit 保持前 limit 项有序。满额后，多数候选只需和末项比较一次。
+func keepBestHit(hits []scoredHit, hit scoredHit, limit int, compare func(scoredHit, scoredHit) int) []scoredHit {
+	if len(hits) == limit && compare(hit, hits[limit-1]) >= 0 {
+		return hits
+	}
+	i, _ := slices.BinarySearchFunc(hits, hit, compare)
+	if len(hits) < limit {
+		hits = append(hits, scoredHit{})
+	}
+	copy(hits[i+1:], hits[i:])
+	hits[i] = hit
+	return hits
+}
+
 // Search 按媒体文件名模糊搜索，支持空格分词、子串、拼音和 ASCII 子序列匹配。
 func (s *Store) Search(q string, page, size int, sortKey, order string) SearchResult {
 	return s.SearchByActor(q, "", page, size, sortKey, order)
@@ -86,7 +108,12 @@ func (s *Store) SearchByActor(q, actor string, page, size int, sortKey, order st
 		return res
 	}
 
+	compare := func(a, b scoredHit) int { return compareHit(a, b, sortKey, order) }
+	firstPage := page == 1 && size <= 20
 	var hits []scoredHit
+	if firstPage {
+		hits = make([]scoredHit, 0, size)
+	}
 	actorCounts := make(map[string]int)
 	s.mu.RLock()
 	for _, m := range s.media {
@@ -108,7 +135,13 @@ func (s *Store) SearchByActor(q, actor string, page, size int, sortKey, order st
 			continue
 		}
 		item := SearchItem{ID: m.ID, Kind: m.Kind.String(), Name: m.Name, Size: m.Size, Mtime: m.Mtime.Unix(), Duration: m.Duration}
-		hits = append(hits, scoredHit{item, score})
+		res.Total++
+		hit := scoredHit{item, score}
+		if firstPage {
+			hits = keepBestHit(hits, hit, size, compare)
+		} else {
+			hits = append(hits, hit)
+		}
 	}
 	s.mu.RUnlock()
 
@@ -118,26 +151,66 @@ func (s *Store) SearchByActor(q, actor string, page, size int, sortKey, order st
 	}
 	sortActors(res.Actors)
 
-	res.Total = len(hits)
-	slices.SortFunc(hits, func(a, b scoredHit) int {
-		comparison, direction := cmp.Compare(a.score, b.score), "desc"
-		if sortKey == "mtime" {
-			comparison, direction = cmp.Compare(a.item.Mtime, b.item.Mtime), order
-		}
-		return compareSort(comparison, direction, a.item.Name, b.item.Name, a.item.ID, b.item.ID)
-	})
+	if !firstPage {
+		slices.SortFunc(hits, compare)
+	}
 
 	start, end := pageBounds(len(hits), page, size)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, h := range hits[start:end] {
 		if m := s.media[h.item.ID]; m != nil {
-			h.item.Where = s.whereLocked(m.FolderID)
+			if m.FolderID != "" {
+				h.item.Where = s.whereLocked(m.FolderID)
+			} else if lib := s.libs[m.LibraryID]; lib != nil {
+				h.item.Where = lib.Label
+			}
 			h.item.CardCover = mediaSummary(m).CardCover
 		}
 		res.Items = append(res.Items, h.item)
 	}
 	return res
+}
+
+// SearchFolders 只匹配目录自身的名称，合集和媒体分别计数、分页。
+func (s *Store) SearchFolders(q string, page, size int, sortKey, order string) FolderPage {
+	page, size = normalizePage(page, size)
+	result := FolderPage{Folders: []FolderSummary{}, Page: page, Size: size}
+	tokens := tokenize(q)
+	if len(tokens) == 0 {
+		return result
+	}
+
+	type folderHit struct {
+		folder *Folder
+		score  int
+	}
+	var hits []folderHit
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, f := range s.folders {
+		lib := s.libs[f.LibraryID]
+		if f.treeEmpty() || lib == nil || !lib.Enabled || lib.LastErr != "" {
+			continue
+		}
+		if ok, score := matchItem(strings.ToLower(f.Name), f.PyFull, f.PyInit, tokens); ok {
+			hits = append(hits, folderHit{f, score})
+		}
+	}
+	slices.SortFunc(hits, func(a, b folderHit) int {
+		left, right := a.folder, b.folder
+		comparison, direction := cmp.Compare(a.score, b.score), "desc"
+		if sortKey == "mtime" {
+			comparison, direction = left.Mtime.Compare(right.Mtime), order
+		}
+		return compareSort(comparison, direction, left.Name, right.Name, left.ID, right.ID)
+	})
+	result.Total = len(hits)
+	start, end := pageBounds(result.Total, page, size)
+	for _, hit := range hits[start:end] {
+		result.Folders = append(result.Folders, s.folderSummary(hit.folder))
+	}
+	return result
 }
 
 func (s *Store) whereLocked(folderID string) string {

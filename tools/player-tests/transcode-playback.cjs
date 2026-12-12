@@ -7,16 +7,69 @@ const { chromium } = require('playwright-core')
 const base = process.env.HESTIA_TEST_BASE || 'http://127.0.0.1:18100'
 const executablePath = process.env.HESTIA_TEST_CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe'
 
-async function playerPage(t, fixture = 'transcode') {
+async function playerPage(t, fixture = 'transcode', autoplay = 'no-user-gesture-required') {
   const { items } = await (await fetch(`${base}/api/search?q=${fixture}`)).json()
   const id = items.find(item => item.name === fixture && item.kind === 'video')?.id
   assert.ok(id, `missing ${fixture} fixture`)
-  const browser = await chromium.launch({ executablePath, args: ['--autoplay-policy=no-user-gesture-required'] })
+  const browser = await chromium.launch({ executablePath, args: [`--autoplay-policy=${autoplay}`] })
   t.after(() => browser.close())
   const context = await browser.newContext()
   const page = await context.newPage()
+  if (fixture !== 'direct') await require('./force-hls.cjs')(page, id)
   return { page, id }
 }
+
+test('playback diagnostics correlate direct failure, HLS startup, and blocked autoplay', async t => {
+  const { page, id } = await playerPage(t, 'direct', 'document-user-activation-required')
+  await page.route(url => url.pathname === `/api/media/${id}/stream`, route => route.fulfill({ status: 415 }))
+  await page.route('**/api/transcode/*/playback.mp4?*', route => route.fulfill({ status: 415 }))
+  const attempts = []
+  page.on('request', request => {
+    if (request.method() !== 'POST') return
+    for (const action of ['remux', 'transcode']) {
+      if (new URL(request.url()).pathname === `/api/media/${id}/${action}`) attempts.push(action)
+    }
+  })
+  const waits = []
+  for (const name of ['direct_error', 'media_ready']) {
+    waits.push(page.waitForResponse(r => r.ok() && r.url().includes('/playback-event?') &&
+      r.request().postDataJSON().event === name, { timeout: 20000 }))
+  }
+  waits.push(page.waitForResponse(r => r.ok() && r.url().includes('/playback-event?') &&
+    r.request().postDataJSON().event === 'play_rejected' && r.request().postDataJSON().source > 1, { timeout: 20000 }))
+  const transcode = page.waitForResponse(r => r.ok() && r.url().endsWith(`/api/media/${id}/transcode`) &&
+    r.request().method() === 'POST', { timeout: 18000 })
+  await page.goto(`${base}/#/play/${id}`)
+
+  const attempt = (await transcode).request().headers()['x-hestia-playback']
+  assert.deepEqual(attempts, ['remux', 'transcode'])
+  assert.match(attempt, /^[0-9a-f]{16}$/)
+  const [direct, ready, blocked] = await Promise.all(waits)
+  for (const event of [direct, ready, blocked]) {
+    assert.equal(new URL(event.url()).searchParams.get('attempt'), attempt)
+  }
+  assert.equal(direct.request().postDataJSON().code, 4)
+  assert.equal(ready.request().postDataJSON().detail, 'hls')
+  assert.equal(blocked.request().postDataJSON().detail, 'NotAllowedError')
+  await page.locator('.xgplayer-play').click()
+  await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.2, null, { timeout: 10000 })
+  await page.close({ runBeforeUnload: true })
+})
+
+test('direct failure plays the temporary MP4 without starting a video encoder', async t => {
+  const { page, id } = await playerPage(t, 'direct')
+  await page.route(url => url.pathname === `/api/media/${id}/stream`, route => route.fulfill({ status: 415 }))
+  const starts = trackStarts(page, id)
+  const remux = page.waitForResponse(r => r.ok() && new URL(r.url()).pathname === `/api/media/${id}/remux`)
+  await page.goto(`${base}/#/play/${id}`)
+  const { url } = await (await remux).json()
+  await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.2)
+  const video = page.locator('video')
+  assert.equal(new URL(await video.evaluate(v => v.currentSrc)).pathname, url)
+  assert.ok(await video.evaluate(v => v.duration > 40))
+  assert.deepEqual(starts, [])
+  await page.close({ runBeforeUnload: true })
+})
 
 test('an in-progress HLS playlist starts at the first segment', async t => {
   const { page, id } = await playerPage(t)
@@ -26,7 +79,7 @@ test('an in-progress HLS playlist starts at the first segment', async t => {
     firstManifest = false
     // Deliver a populated playlist without ENDLIST, as can happen on a slow
     // connection when the transcoder is several segments ahead of the client.
-    const deadline = Date.now() + 15000
+    const deadline = Date.now() + 25000
     let manifest = ''
     while (Date.now() < deadline) {
       const response = await fetch(route.request().url(), {
@@ -36,10 +89,9 @@ test('an in-progress HLS playlist starts at the first segment', async t => {
       assert.equal(response.status, 200, 'a growing playlist must not revalidate to an older snapshot')
       assert.equal(response.headers.get('cache-control'), 'no-store')
       manifest = await response.text()
-      if (manifest.includes('#EXT-X-ENDLIST')) break
+      if ((manifest.match(/^seg\d+\.ts$/gm) || []).length >= 4) break
       await delay(100)
     }
-    assert.ok(manifest.includes('#EXT-X-ENDLIST'), 'fixture transcode did not finish')
     assert.match(manifest, /^#EXT-X-START:TIME-OFFSET=0,PRECISE=YES$/m)
     const firstSegmentSeconds = Number(manifest.match(/^#EXTINF:([0-9.]+)/m)?.[1])
     assert.ok(firstSegmentSeconds >= 3.9 && firstSegmentSeconds <= 4.1, `first segment should be about four seconds, got ${firstSegmentSeconds}`)
@@ -55,6 +107,29 @@ test('an in-progress HLS playlist starts at the first segment', async t => {
 })
 
 const manifestPattern = '**/api/transcode/*/index.m3u8'
+
+test('a failed hardware HLS session restarts playback once on CPU', async t => {
+  const { page, id } = await playerPage(t)
+  const starts = []
+  let hardwareManifest
+  await page.route(`**/api/media/${id}/transcode`, async route => {
+    const options = route.request().postDataJSON()
+    starts.push(options.forceCPU)
+    if (options.forceCPU) return route.continue()
+    const response = await route.fetch()
+    const session = await response.json()
+    hardwareManifest = session.url
+    await route.fulfill({ response, json: { ...session, encoder: 'h264_nvenc' } })
+  })
+  await page.route(manifestPattern, route => {
+    if (new URL(route.request().url()).pathname === hardwareManifest) return route.fulfill({ status: 410 })
+    return route.continue()
+  })
+  await page.goto(`${base}/#/play/${id}`)
+  await page.waitForFunction(() => document.querySelector('video')?.currentTime > 0.3, null, { timeout: 18000 })
+  assert.deepEqual(starts, [false, true])
+  await page.close({ runBeforeUnload: true })
+})
 
 async function removeSession(route) {
   const path = new URL(route.request().url()).pathname.replace('/index.m3u8', '')

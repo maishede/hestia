@@ -15,6 +15,7 @@ function timeAgo(ms) {
   return relativeTime(-Math.round(d / 86400e3), 'day')
 }
 
+import { shortcuts } from '../collection.js'
 export function HomeView(app, viewState) {
   const sort = getSort()
   if (sort.key === 'size') sort.key = 'name'
@@ -29,7 +30,7 @@ export function HomeView(app, viewState) {
     <div class="library-layout">
       ${actorFilterMarkup()}
       <div class="library-content">
-        <div id="recentWrap"></div>
+        ${shortcuts()}<div id="recentWrap"></div>
         <div class="page-head">
           <h2 id="libraryTitle">${esc(t('library'))}</h2>
           <span class="count" id="count"></span>
@@ -100,6 +101,12 @@ export function HomeView(app, viewState) {
       if (!confirm(t('confirmClearProgress'))) return
       try {
         await del('/api/progress')
+        try {
+          const keys = Object.keys(localStorage).filter(key => key.startsWith('hestia.progress.'))
+          for (const key of keys) localStorage.removeItem(key)
+        } catch (error) {
+          toast(error.message, 'err')
+        }
         loadRecent()
       } catch (error) {
         toast(error.message, 'err')

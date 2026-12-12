@@ -7,29 +7,37 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
 // TranscodeSession 一次 ffmpeg 按需转码会话（HLS VOD，写入临时目录）。
 type TranscodeSession struct {
-	ID        string    `json:"id"`
-	MediaID   string    `json:"mediaId"`
-	Dir       string    `json:"-"`
-	Start     float64   `json:"start"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID          string    `json:"id"`
+	MediaID     string    `json:"mediaId"`
+	Dir         string    `json:"-"`
+	Start       float64   `json:"start"`
+	CreatedAt   time.Time `json:"createdAt"`
+	Encoder     string    `json:"encoder"`
+	CPUFallback bool      `json:"cpuFallback"`
 
+	options        playbackOptions
 	sourcePath     string
-	cmd            *exec.Cmd
+	cancel         context.CancelFunc
 	done           chan struct{}
-	waitErr        error
 	lastAccess     time.Time
 	unclaimedUntil time.Time
+	trace          playbackTrace
+	segmentRead    bool
+	hardwareFailed bool
+	remux          bool
 }
 
 type transcodeReservation struct {
@@ -41,6 +49,7 @@ const (
 	reservationLifetime       = 2 * time.Minute
 	maxReservations           = 1024
 	transcodeIdleTimeout      = 2 * time.Minute
+	remuxIdleTimeout          = 30 * time.Minute
 	transcodeUnclaimedTimeout = 20 * time.Second
 	transcodeCleanupInterval  = 5 * time.Second
 	hlsSegmentSeconds         = 4
@@ -48,6 +57,7 @@ const (
 
 var errReservationGone = errors.New("转码会话已取消或已过期")
 var errTranscodeStopped = errors.New("转码会话已停止")
+var errGPUTranscodeFailed = errors.New("GPU 转码中断")
 
 type Transcoder struct {
 	mu           sync.Mutex
@@ -55,6 +65,8 @@ type Transcoder struct {
 	stopping     map[string]*TranscodeSession
 	reservations map[string]transcodeReservation
 	ffmpeg       string
+	gpu          gpuProbe
+	logger       *log.Logger
 	dataDir      string
 	resolve      func(mediaID string) (string, error)
 	maxSessions  int
@@ -69,6 +81,7 @@ func NewTranscoder(ffmpeg, dataDir string, resolve func(string) (string, error))
 		stopping:     map[string]*TranscodeSession{},
 		reservations: map[string]transcodeReservation{},
 		ffmpeg:       ffmpeg,
+		gpu:          gpuProbe{ffmpeg: ffmpeg},
 		dataDir:      dataDir,
 		resolve:      resolve,
 		maxSessions:  3,
@@ -87,6 +100,9 @@ func NewTranscoder(ffmpeg, dataDir string, resolve func(string) (string, error))
 	go t.janitor()
 	return t
 }
+
+func (t *Transcoder) GPUStatus() GPUStatus                    { return t.gpu.snapshot() }
+func (t *Transcoder) DetectGPU(ctx context.Context) GPUStatus { return t.gpu.detect(ctx, true) }
 
 func (t *Transcoder) Close() {
 	close(t.stop)
@@ -114,7 +130,11 @@ func (t *Transcoder) reap(now time.Time) {
 	t.expireReservationsLocked(now)
 	for _, s := range t.sessions {
 		unclaimedExpired := !s.unclaimedUntil.IsZero() && !now.Before(s.unclaimedUntil)
-		if unclaimedExpired || now.Sub(s.lastAccess) >= transcodeIdleTimeout {
+		idleLimit := transcodeIdleTimeout
+		if s.remux {
+			idleLimit = remuxIdleTimeout
+		}
+		if unclaimedExpired || now.Sub(s.lastAccess) >= idleLimit {
 			t.killLocked(s, true)
 		}
 	}
@@ -170,7 +190,21 @@ func (t *Transcoder) newSIDLocked() string {
 // 避免一个起播阻塞其他用户长达 30 秒。
 // reservationID 为空时兼容旧客户端；非空时只能启动未取消、未过期的预留会话。
 func (t *Transcoder) Start(ctx context.Context, mediaID string, startSec float64, reservationID string) (*TranscodeSession, error) {
+	return t.startWithEncoder(ctx, mediaID, startSec, reservationID, playbackTrace{}, "")
+}
+
+func (t *Transcoder) startWithEncoder(ctx context.Context, mediaID string, startSec float64, reservationID string, trace playbackTrace, encoder string, opts ...playbackOptions) (*TranscodeSession, error) {
+	return t.startSession(ctx, mediaID, startSec, reservationID, trace, false, func(ctx context.Context, s *TranscodeSession, ready chan<- error) {
+		if len(opts) > 0 {
+			s.options = opts[0]
+		}
+		t.runSession(ctx, s, encoder, ready)
+	})
+}
+
+func (t *Transcoder) startSession(ctx context.Context, mediaID string, startSec float64, reservationID string, trace playbackTrace, remux bool, run func(context.Context, *TranscodeSession, chan<- error)) (*TranscodeSession, error) {
 	if t.ffmpeg == "" {
+		trace.logf("event=ffmpeg_unavailable")
 		return nil, errors.New("未找到 ffmpeg，无法转码（可将 ffmpeg 放到程序同目录或加入 PATH）")
 	}
 	if startSec < 0 {
@@ -211,101 +245,181 @@ func (t *Transcoder) Start(ctx context.Context, mediaID string, startSec float64
 	abs, err := t.resolve(mediaID)
 	if err != nil {
 		t.mu.Unlock()
+		trace.logf("event=transcode_source_unavailable")
 		return nil, err
 	}
 	dir := filepath.Join(t.dataDir, "transcode", sid)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.mu.Unlock()
+		trace.logf("event=transcode_directory_unavailable error_type=%T", err)
 		return nil, err
 	}
-	segmentSeconds := strconv.Itoa(hlsSegmentSeconds)
-	args := []string{
-		"-nostdin", "-hide_banner", "-loglevel", "error",
-		"-ss", strconv.FormatFloat(startSec, 'f', 2, 64),
-		"-i", abs,
-		"-map", "0:v:0", "-map", "0:a:0?",
-		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-		// 浏览器兼容的 8 位 4:2:0 要求偶数宽高，填充避免缩放原画面。
-		"-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p",
-		"-force_key_frames", "expr:gte(t,n_forced*" + segmentSeconds + ")",
-		"-c:a", "aac", "-ac", "2", "-ar", "48000",
-		"-sn", "-dn",
-		"-f", "hls",
-		"-hls_time", segmentSeconds, "-hls_list_size", "0", "-start_number", "0",
-		"-hls_segment_filename", filepath.Join(dir, "seg%05d.ts"),
-		filepath.Join(dir, "index.m3u8"),
-	}
-	cmd := exec.Command(t.ffmpeg, args...)
-	hideChildWindow(cmd)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		_ = os.RemoveAll(dir)
-		t.mu.Unlock()
-		return nil, err
+	// The process belongs to the session after the HTTP response has completed.
+	runCtx, cancel := context.WithCancel(context.Background())
+	if trace.logger == nil && t.logger != nil {
+		trace = playbackTrace{logger: t.logger, attempt: "-", mediaID: mediaID}
 	}
 	s := &TranscodeSession{
 		ID: sid, MediaID: mediaID, Dir: dir, Start: startSec,
 		CreatedAt: time.Now(), lastAccess: time.Now(),
-		sourcePath: abs, cmd: cmd, done: make(chan struct{}),
+		sourcePath: abs, cancel: cancel, done: make(chan struct{}), trace: trace, remux: remux,
 	}
-	go func() {
-		s.waitErr = cmd.Wait()
-		close(s.done)
-		t.mu.Lock()
-		delete(t.stopping, s.ID)
-		t.mu.Unlock()
-	}()
 	t.sessions[sid] = s
 	t.mu.Unlock()
 
-	// ---- 锁外段：等待首个 playlist 落盘 ----
-	playlist := filepath.Join(dir, "index.m3u8")
-	deadline := time.NewTimer(30 * time.Second)
+	ready := make(chan error, 1)
+	go run(runCtx, s, ready)
+	select {
+	case <-ctx.Done():
+		t.Stop(sid)
+		return nil, ctx.Err()
+	case err := <-ready:
+		if ctx.Err() != nil {
+			t.Stop(sid)
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		return t.finishStart(ctx, s, reservationID != "")
+	}
+}
+
+func (t *Transcoder) runSession(ctx context.Context, s *TranscodeSession, encoder string, ready chan<- error) {
+	defer s.cancel()
+	if !ValidGPUEncoder(encoder) || encoder == "" {
+		encoder = "libx264"
+	}
+	publish := func() {
+		s.Encoder = encoder
+		ready <- nil
+	}
+	started, err := t.runEncoder(ctx, s, encoder, publish)
+	if !started && err != nil && ctx.Err() == nil && encoder != "libx264" {
+		s.trace.logf("event=gpu_fallback session=%s encoder=%s stage=start reason=%q", s.ID, encoder, err)
+		s.CPUFallback = true
+		encoder = "libx264"
+		// A partial hardware playlist must never be read as CPU output.
+		if err = os.RemoveAll(s.Dir); err == nil {
+			err = os.MkdirAll(s.Dir, 0o755)
+		}
+		if err == nil {
+			started, err = t.runEncoder(ctx, s, encoder, publish)
+		}
+	}
+
+	t.finishSession(ctx, s, started, err, encoder != "libx264", ready)
+}
+
+func (t *Transcoder) finishSession(ctx context.Context, s *TranscodeSession, started bool, err error, hardware bool, ready chan<- error) {
+	t.mu.Lock()
+	active := t.sessions[s.ID] == s
+	if active && !started {
+		delete(t.sessions, s.ID)
+	}
+	if active && started && err != nil && hardware {
+		s.hardwareFailed = true
+	}
+	delete(t.stopping, s.ID)
+	close(s.done)
+	t.mu.Unlock()
+	if active && started && err != nil && hardware {
+		s.trace.logf("event=gpu_fallback session=%s encoder=%s stage=playback reason=%q", s.ID, s.Encoder, err)
+	}
+	if !started {
+		_ = os.RemoveAll(s.Dir)
+		if !active || ctx.Err() != nil {
+			err = errTranscodeStopped
+		}
+		ready <- err
+	}
+}
+
+func (t *Transcoder) runEncoder(ctx context.Context, s *TranscodeSession, encoder string, publish func()) (bool, error) {
+	input, output := transcodeVideoArgs(encoder)
+	segmentSeconds := strconv.Itoa(hlsSegmentSeconds)
+	args := append([]string{"-nostdin", "-hide_banner", "-loglevel", "error"}, input...)
+	args = append(args, "-ss", strconv.FormatFloat(s.Start, 'f', 2, 64), "-i", s.sourcePath, "-map", "0:v:0", "-map", audioMap(s.options.Audio))
+	if s.options.Height > 0 {
+		for i, arg := range output {
+			if arg == "-vf" {
+				output[i+1] = "scale=-2:min(ih\\," + strconv.Itoa(s.options.Height) + ")," + output[i+1]
+			}
+		}
+	}
+	args = append(args, output...)
+	playlist := filepath.Join(s.Dir, "index.m3u8")
+	args = append(args, "-force_key_frames", "expr:gte(t,n_forced*"+segmentSeconds+")",
+		"-c:a", "aac", "-ac", "2", "-ar", "48000", "-sn", "-dn", "-f", "hls",
+		"-hls_time", segmentSeconds, "-hls_list_size", "0", "-start_number", "0",
+		"-hls_segment_filename", filepath.Join(s.Dir, "seg%05d.ts"), playlist)
+	encoderCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd := exec.CommandContext(encoderCtx, t.ffmpeg, args...)
+	hideChildWindow(cmd)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		s.trace.logf("event=ffmpeg_start_failed session=%s encoder=%s error_type=%T", s.ID, encoder, err)
+		return false, err
+	}
+	s.trace.logf("event=transcode_encoder session=%s encoder=%s", s.ID, encoder)
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	failure := func(err error) error {
+		if err == nil || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		detail := stderr.String()
+		for _, path := range []string{s.sourcePath, s.Dir} {
+			detail = strings.ReplaceAll(detail, path, "<path>")
+			detail = strings.ReplaceAll(detail, filepath.ToSlash(path), "<path>")
+		}
+		detail = tailText(strings.TrimSpace(detail))
+		s.trace.logf("event=ffmpeg_exit_failed session=%s encoder=%s error=%q stderr=%q", s.ID, encoder, err, detail)
+		return fmt.Errorf("ffmpeg 失败: %v %s", err, detail)
+	}
+	timeout := 30 * time.Second
+	if encoder != "libx264" {
+		timeout = 12 * time.Second
+	}
+	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if err := ctx.Err(); err != nil {
-			t.Stop(sid)
-			return nil, err
-		}
-		if _, err := os.Stat(playlist); err == nil {
-			return t.finishStart(ctx, s, reservationID != "")
-		}
 		select {
-		case <-s.done:
-			// 小文件可能在首次轮询前就全部转完并正常退出
-			if _, statErr := os.Stat(playlist); statErr == nil {
-				return t.finishStart(ctx, s, reservationID != "")
+		case err := <-exited:
+			if err != nil || ctx.Err() != nil {
+				return false, failure(err)
 			}
-			t.mu.Lock()
-			active := t.sessions[sid] == s
-			if active {
-				delete(t.sessions, sid)
+			if _, err := os.Stat(playlist); err != nil {
+				return false, fmt.Errorf("转码异常结束: %s", tailText(stderr.String()))
 			}
-			t.mu.Unlock()
-			if !active {
-				return nil, errTranscodeStopped
-			}
-			tail := stderr.String()
-			if len(tail) > 400 {
-				tail = tail[len(tail)-400:]
-			}
-			_ = os.RemoveAll(dir)
-			if s.waitErr != nil {
-				return nil, fmt.Errorf("ffmpeg 失败: %s", tail)
-			}
-			return nil, fmt.Errorf("转码异常结束: %s", tail)
+			publish()
+			return true, nil
 		case <-ctx.Done():
-			t.Stop(sid)
-			return nil, ctx.Err()
+			<-exited
+			return false, ctx.Err()
 		case <-ticker.C:
+			if _, err := os.Stat(playlist); err == nil {
+				publish()
+				return true, failure(<-exited)
+			}
 		case <-deadline.C:
-			t.Stop(sid)
-			return nil, errors.New("转码启动超时")
+			cancel()
+			<-exited
+			s.trace.logf("event=ffmpeg_first_playlist_timeout session=%s encoder=%s", s.ID, encoder)
+			return false, errors.New("转码启动超时")
 		}
 	}
+}
+
+func tailText(value string) string {
+	if len(value) > 400 {
+		return value[len(value)-400:]
+	}
+	return value
 }
 
 func (t *Transcoder) finishStart(ctx context.Context, s *TranscodeSession, reserved bool) (*TranscodeSession, error) {
@@ -330,24 +444,43 @@ var segNameRe = regexp.MustCompile(`^(index\.m3u8|seg\d+\.ts)$`)
 
 // Serve 向客户端回传会话内的 playlist / 分片。
 func (t *Transcoder) Serve(sid, name string) (string, error) {
-	if !segNameRe.MatchString(name) {
-		return "", errors.New("非法文件名")
-	}
 	t.mu.Lock()
 	s, ok := t.sessions[sid]
+	failed := ok && s.hardwareFailed
 	t.mu.Unlock()
 	if !ok {
 		return "", errors.New("转码会话不存在或已结束")
 	}
+	if (s.remux && name != remuxFilename) || (!s.remux && !segNameRe.MatchString(name)) {
+		return "", errors.New("非法文件名")
+	}
+	if failed {
+		return "", errGPUTranscodeFailed
+	}
 	return filepath.Join(s.Dir, name), nil
 }
 
-func (t *Transcoder) markRead(sid string) {
+func (t *Transcoder) markRead(sid, name string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if s := t.sessions[sid]; s != nil {
-		s.lastAccess = time.Now()
-		s.unclaimedUntil = time.Time{}
+	s := t.sessions[sid]
+	if s == nil {
+		t.mu.Unlock()
+		return
+	}
+	s.lastAccess = time.Now()
+	firstPlaylist := name == "index.m3u8" && !s.unclaimedUntil.IsZero()
+	firstSegment := name != "index.m3u8" && !s.segmentRead
+	s.unclaimedUntil = time.Time{}
+	if firstSegment {
+		s.segmentRead = true
+	}
+	t.mu.Unlock()
+	if firstPlaylist || firstSegment {
+		event := "hls_first_delivery"
+		if s.remux {
+			event = "remux_first_delivery"
+		}
+		s.trace.logf("event=%s session=%s file=%q elapsed_ms=%d", event, s.ID, name, time.Since(s.CreatedAt).Milliseconds())
 	}
 }
 
@@ -411,12 +544,12 @@ func (t *Transcoder) Active() int {
 // killLocked 结束进程并延迟清理目录（持锁调用）。
 func (t *Transcoder) killLocked(s *TranscodeSession, async bool) {
 	delete(t.sessions, s.ID)
-	if s.cmd != nil && s.cmd.Process != nil {
+	if s.cancel != nil {
 		select {
 		case <-s.done:
 		default:
 			t.stopping[s.ID] = s
-			_ = s.cmd.Process.Kill()
+			s.cancel()
 		}
 	}
 	dir := s.Dir

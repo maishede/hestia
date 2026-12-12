@@ -2,6 +2,7 @@ package progress
 
 import (
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,16 +19,19 @@ type Entry struct {
 	Device    string  `json:"device,omitempty"`
 	Name      string  `json:"name,omitempty"`
 	Folder    string  `json:"folder,omitempty"`
+	Cleared   bool    `json:"cleared,omitempty"`
+	ClearedAt int64   `json:"clearedAt,omitempty"` // Keep the clear boundary even after replay.
 }
 
 type Store struct {
-	mu      sync.Mutex
-	path    string
-	m       map[string]*Entry
-	renamed map[string]mediaRedirect
-	dirty   bool
-	stop    chan struct{}
-	wg      sync.WaitGroup
+	mu         sync.Mutex
+	path       string
+	m          map[string]*Entry
+	renamed    map[string]mediaRedirect
+	dirty      bool
+	saveFailed bool // 仅由 saver 和等待其退出后的 Close 访问
+	stop       chan struct{}
+	wg         sync.WaitGroup
 }
 
 type mediaRedirect struct {
@@ -59,7 +63,7 @@ func New(dataDir string) (*Store, error) {
 func (s *Store) Close() {
 	close(s.stop)
 	s.wg.Wait()
-	s.save()
+	s.flush(true)
 }
 
 func (s *Store) saver() {
@@ -71,59 +75,138 @@ func (s *Store) saver() {
 		case <-s.stop:
 			return
 		case <-t.C:
-			s.save()
+			s.flush(false)
 		}
 	}
 }
 
-func (s *Store) save() {
+func (s *Store) flush(final bool) {
+	err := s.save()
+	switch {
+	case err != nil && final:
+		log.Printf("退出时保存播放进度失败：%v", err)
+	case err != nil && !s.saveFailed:
+		log.Printf("保存播放进度失败，将自动重试：%v", err)
+	case err == nil && s.saveFailed:
+		log.Print("播放进度保存已恢复")
+	}
+	s.saveFailed = err != nil
+}
+
+func (s *Store) save() error {
+	return s.saveWith(writeProgressFile)
+}
+
+func (s *Store) saveWith(write func(string, []byte) error) error {
 	s.mu.Lock()
 	if !s.dirty {
 		s.mu.Unlock()
-		return
+		return nil
 	}
 	raw, err := json.Marshal(s.m)
-	s.dirty = false
+	// 只清除当前快照的标记，写盘期间的新修改仍需在下一轮保存。
+	s.dirty = err != nil
 	s.mu.Unlock()
 	if err != nil {
-		return
+		return err
 	}
-	tmp := s.path + ".tmp"
-	if os.WriteFile(tmp, raw, 0o644) == nil {
-		_ = os.Rename(tmp, s.path)
+	if err := write(s.path, raw); err != nil {
+		s.mu.Lock()
+		s.dirty = true
+		s.mu.Unlock()
+		return err
 	}
+	return nil
+}
+
+func writeProgressFile(path string, raw []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func (s *Store) Set(e Entry) {
+	s.SetIfCurrent(e, nil)
+}
+
+// SetIfCurrent checks the last observed clear under the same lock as the write.
+// Older clients omit the boundary and retain last-writer-wins behaviour.
+func (s *Store) SetIfCurrent(e Entry, observed *int64) (int64, bool) {
 	if e.MediaID == "" {
-		return
+		return 0, false
 	}
-	e.UpdatedAt = time.Now().UnixMilli()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e.MediaID = s.redirectID(e.MediaID)
 	if e.MediaID == "" {
-		return
+		// A deleted file can still be buffered. Acknowledge and discard.
+		return 0, true
 	}
+	e.ClearedAt = s.clearTimeLocked(e.MediaID)
+	if observed != nil && *observed != e.ClearedAt {
+		return e.ClearedAt, false
+	}
+	e.Cleared = false
+	e.UpdatedAt = s.operationTime(e.MediaID, true)
 	s.m[e.MediaID] = &e
 	s.dirty = true
+	return e.ClearedAt, true
+}
+
+// operationTime is called with mu held. A replay must win even in the
+// same millisecond as a clear. A clear wins ties with earlier playback.
+func (s *Store) operationTime(id string, replay bool) int64 {
+	at := time.Now().UnixMilli()
+	for _, e := range []*Entry{s.m[""], s.m[id]} {
+		if e != nil {
+			floor := e.UpdatedAt
+			if !replay || e.Cleared {
+				floor++
+			}
+			at = max(at, floor)
+		}
+	}
+	return at
 }
 
 func (s *Store) Get(mediaID string) (Entry, bool) {
+	e, _ := s.ResumeState(mediaID)
+	return e, e.MediaID != ""
+}
+
+// ResumeState returns the visible progress and the latest applicable clear time.
+func (s *Store) ResumeState(mediaID string) (Entry, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mediaID = s.redirectID(mediaID)
-	if e, ok := s.m[mediaID]; ok {
-		return *e, true
+	clearedAt := s.clearTimeLocked(mediaID)
+	if e := s.m[mediaID]; mediaID != "" && e != nil && !e.Cleared {
+		return *e, clearedAt
 	}
-	return Entry{}, false
+	return Entry{}, clearedAt
+}
+
+func (s *Store) clearTimeLocked(mediaID string) int64 {
+	var clearedAt int64
+	if global := s.m[""]; global != nil && global.Cleared {
+		clearedAt = global.UpdatedAt
+	}
+	if e := s.m[mediaID]; mediaID != "" && e != nil {
+		if e.Cleared {
+			return max(clearedAt, e.UpdatedAt)
+		}
+		return max(clearedAt, e.ClearedAt)
+	}
+	return clearedAt
 }
 
 func (s *Store) Delete(mediaID string) {
 	s.mu.Lock()
 	mediaID = s.redirectID(mediaID)
-	if _, ok := s.m[mediaID]; ok {
-		delete(s.m, mediaID)
+	if mediaID != "" {
+		s.m[mediaID] = &Entry{MediaID: mediaID, UpdatedAt: s.operationTime(mediaID, false), Cleared: true}
 		s.dirty = true
 	}
 	s.mu.Unlock()
@@ -146,13 +229,13 @@ func (s *Store) UpdateMediaIDs(removed []string, moved map[string]string) {
 	expires := now.Add(2 * time.Hour)
 	for _, id := range removed {
 		s.renamed[id] = mediaRedirect{expires: expires}
-		if _, ok := s.m[id]; ok {
+		if _, ok := s.m[id]; id != "" && ok {
 			delete(s.m, id)
 			s.dirty = true
 		}
 	}
 	for oldID, newID := range moved {
-		if oldID == newID {
+		if oldID == "" || newID == "" || oldID == newID {
 			continue
 		}
 		s.renamed[oldID] = mediaRedirect{to: newID, expires: expires}
@@ -160,7 +243,8 @@ func (s *Store) UpdateMediaIDs(removed []string, moved map[string]string) {
 		if !ok {
 			continue
 		}
-		if existing := s.m[newID]; existing == nil || existing.UpdatedAt < entry.UpdatedAt {
+		if existing := s.m[newID]; existing == nil || existing.UpdatedAt < entry.UpdatedAt ||
+			(existing.UpdatedAt == entry.UpdatedAt && entry.Cleared) {
 			entry.MediaID = newID
 			s.m[newID] = entry
 		}
@@ -192,7 +276,13 @@ func (s *Store) redirectID(id string) string {
 
 func (s *Store) Clear() {
 	s.mu.Lock()
-	s.m = map[string]*Entry{}
+	at := time.Now().UnixMilli()
+	for _, e := range s.m {
+		if e != nil {
+			at = max(at, e.UpdatedAt+1)
+		}
+	}
+	s.m = map[string]*Entry{"": {UpdatedAt: at, Cleared: true}}
 	s.dirty = true
 	s.mu.Unlock()
 }
@@ -204,8 +294,8 @@ func (s *Store) Recent(n int) []Entry {
 	}
 	s.mu.Lock()
 	out := make([]Entry, 0, len(s.m))
-	for _, e := range s.m {
-		if e.Position > 30 && (e.Duration <= 0 || e.Position < e.Duration*0.97) {
+	for id, e := range s.m {
+		if id != "" && e != nil && !e.Cleared && e.Position > 30 && (e.Duration <= 0 || e.Position < e.Duration*0.97) {
 			out = append(out, *e)
 		}
 	}

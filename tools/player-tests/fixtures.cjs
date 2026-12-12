@@ -15,6 +15,7 @@ function ffmpeg(args) {
   if (result.error || result.status !== 0) throw result.error || new Error(`ffmpeg exited ${result.status}`)
 }
 ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '45', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', '-shortest', join(films, 'direct.mp4')])
-ffmpeg(['-i', join(films, 'direct.mp4'), '-i', join(dir, 'embedded.srt'), '-map', '0:v:0', '-map', '0:a:0', '-map', '1:0', '-c:v', 'libx265', '-x265-params', 'pools=2:log-level=error', '-preset', 'ultrafast', '-c:a', 'ac3', '-c:s', 'srt', join(films, 'transcode.mkv')])
+ffmpeg(['-i', join(films, 'direct.mp4'), '-i', join(dir, 'embedded.srt'), '-map', '0:v:0', '-map', '0:a:0', '-map', '1:0', '-c:v', 'libx265', '-pix_fmt', 'yuv444p', '-x265-params', 'pools=2:log-level=error', '-preset', 'ultrafast', '-c:a', 'ac3', '-c:s', 'srt', join(films, 'transcode.mkv')])
 ffmpeg(['-f', 'lavfi', '-i', 'testsrc=size=321x181:rate=24', '-t', '9', '-c:v', 'libx265', '-pix_fmt', 'yuv444p10le', '-x265-params', 'pools=2:log-level=error', '-preset', 'ultrafast', '-an', join(films, 'transcode-10bit.mkv')])
+ffmpeg(['-stream_loop', '2', '-i', join(films, 'direct.mp4'), '-t', '120', '-c', 'copy', join(films, 'resume-long.mp4')])
 console.log(`Fixture library: ${dir}`)

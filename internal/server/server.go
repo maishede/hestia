@@ -22,9 +22,10 @@ import (
 	"hestia/internal/progress"
 )
 
-const Version = "0.4.5"
+const Version = "0.5.0"
 
 type Server struct {
+	traffic          traffic
 	deleteAccessCode string
 	cfg              *config.Manager
 	store            *index.Store
@@ -33,6 +34,7 @@ type Server struct {
 	prog             *progress.Store
 	dataDir          string
 	logger           *log.Logger
+	compat           *compatibilityQueue
 
 	mux   *http.ServeMux
 	index []byte
@@ -53,6 +55,9 @@ type Server struct {
 }
 
 func New(cfg *config.Manager, store *index.Store, tc Toolchain, tr *Transcoder, prog *progress.Store, dataDir string, webFS fs.FS, logger *log.Logger) (*Server, error) {
+	if tr != nil {
+		tr.logger = logger
+	}
 	var code [16]byte
 	rand.Read(code[:])
 	s := &Server{
@@ -60,6 +65,7 @@ func New(cfg *config.Manager, store *index.Store, tc Toolchain, tr *Transcoder, 
 		cfg:              cfg, store: store, tc: tc, tr: tr, prog: prog, dataDir: dataDir, logger: logger,
 		mux: http.NewServeMux(), imageSlots: make(chan struct{}, 2), frameSlots: make(chan struct{}, 2),
 	}
+	s.compat = newCompatibilityQueue(s)
 	assets, err := fs.Sub(webFS, "assets")
 	if err != nil {
 		return nil, err
@@ -78,12 +84,17 @@ func New(cfg *config.Manager, store *index.Store, tc Toolchain, tr *Transcoder, 
 	s.mux.HandleFunc("GET /api/folders/{id}/delete-preview", s.handleFolderDeletePreview)
 	s.mux.HandleFunc("GET /api/delete-access-code", s.handleDeleteAccessCode)
 	s.mux.HandleFunc("POST /api/folders/{id}/delete", s.handleFolderDelete)
+	s.mux.HandleFunc("POST /api/catalog", s.catalog)
+	s.mux.HandleFunc("GET /api/inspect/{id}/{feature}", s.inspectMedia)
 	s.mux.HandleFunc("GET /api/search", s.handleSearch)
 	s.mux.HandleFunc("GET /api/media/{id}", s.handleMediaDetail)
 	s.mux.HandleFunc("GET /api/media/{id}/stream", s.handleStream)
+	s.mux.HandleFunc("GET /api/media/{id}/compatible/{token}", s.handleStream)
+	s.mux.HandleFunc("POST /api/media/{id}/playback-event", s.handlePlaybackEvent)
 	s.mux.HandleFunc("GET /api/media/{id}/image", s.handleImage)
 	s.mux.HandleFunc("GET /api/media/{id}/thumb", s.handleMediaThumb)
 	s.mux.HandleFunc("POST /api/media/{id}/transcode/reserve", s.handleTranscodeReserve)
+	s.mux.HandleFunc("POST /api/media/{id}/remux", s.handlePlaybackRemux)
 	s.mux.HandleFunc("POST /api/media/{id}/transcode", s.handleTranscodeStart)
 	s.mux.HandleFunc("GET /api/transcode/{sid}/{file}", s.handleTranscodeFile)
 	s.mux.HandleFunc("DELETE /api/transcode/{sid}", s.handleTranscodeStop)
@@ -192,7 +203,7 @@ func (s *Server) Running() bool {
 }
 
 func (s *Server) serveOn(ln net.Listener, listen string, port, requestedPort int) {
-	srv := &http.Server{Handler: s.mux, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: http.HandlerFunc(s.measure), ReadHeaderTimeout: 10 * time.Second}
 	s.mu.Lock()
 	s.srv, s.port, s.listen, s.requestedPort = srv, port, listen, requestedPort
 	s.mu.Unlock()

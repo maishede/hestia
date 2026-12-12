@@ -17,6 +17,7 @@ async function main() {
   try {
     const context = await browser.newContext()
     const page = await context.newPage()
+    await require('./force-hls.cjs')(page, media.id)
     let release, started, startBody
     const blocked = new Promise(resolve => { release = resolve })
     const ready = new Promise(resolve => { started = resolve })
@@ -45,6 +46,7 @@ async function main() {
 
     const reserveContext = await browser.newContext()
     const reservePage = await reserveContext.newPage()
+    await require('./force-hls.cjs')(reservePage, media.id)
     let releaseReserve, reserved, reservationId, startSeen = false
     const reserveBlocked = new Promise(resolve => { releaseReserve = resolve })
     const reserveReady = new Promise(resolve => { reserved = resolve })
@@ -73,6 +75,7 @@ async function main() {
 
     const restoredContext = await browser.newContext()
     const restoredPage = await restoredContext.newPage()
+    await require('./force-hls.cjs')(restoredPage, media.id)
     try {
       const first = restoredPage.waitForResponse(r => r.url().endsWith(`/api/media/${media.id}/transcode`) && r.request().method() === 'POST')
       await restoredPage.goto(`${base}/#/play/${media.id}`)

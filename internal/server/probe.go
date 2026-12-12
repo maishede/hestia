@@ -53,10 +53,28 @@ func (t Toolchain) FFprobeOK() bool { return t.FFprobe != "" }
 type ProbeResult struct {
 	Duration float64
 	VCodec   string
+	PixFmt   string
 	ACodec   string
 	Width    int
 	Height   int
 	Subs     []index.SubStream
+	Video    []videoProbeStream
+	Audio    []audioProbeStream
+}
+
+type videoProbeStream struct {
+	Codec, PixFmt string
+	Width, Height int
+	Frames        int64
+	Duration      float64
+}
+
+type audioProbeStream struct {
+	Language, Title string
+	Codec           string
+	Channels        int
+	BitRate         int64
+	Duration        float64
 }
 
 func runFFprobe(ctx context.Context, ffprobe, path string) (*ProbeResult, error) {
@@ -64,7 +82,7 @@ func runFFprobe(ctx context.Context, ffprobe, path string) (*ProbeResult, error)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffprobe,
 		"-v", "error", "-print_format", "json",
-		"-show_entries", "format=duration:stream=index,codec_type,codec_name,width,height:stream_tags=language,title",
+		"-show_entries", "format=duration:stream=index,codec_type,codec_name,pix_fmt,width,height,channels,bit_rate,nb_frames,duration:stream_disposition=attached_pic,timed_thumbnails:stream_tags=language,title",
 		path)
 	hideChildWindow(cmd)
 	out, err := cmd.Output()
@@ -73,15 +91,24 @@ func runFFprobe(ctx context.Context, ffprobe, path string) (*ProbeResult, error)
 	}
 	var probe struct {
 		Streams []struct {
-			Index     int    `json:"index"`
-			CodecType string `json:"codec_type"`
-			CodecName string `json:"codec_name"`
-			Width     int    `json:"width"`
-			Height    int    `json:"height"`
-			Tags      struct {
+			Index       int    `json:"index"`
+			CodecType   string `json:"codec_type"`
+			CodecName   string `json:"codec_name"`
+			PixFmt      string `json:"pix_fmt"`
+			Width       int    `json:"width"`
+			Height      int    `json:"height"`
+			Channels    int    `json:"channels"`
+			BitRate     string `json:"bit_rate"`
+			Frames      string `json:"nb_frames"`
+			Duration    string `json:"duration"`
+			Disposition struct {
+				Attached  int `json:"attached_pic"`
+				Thumbnail int `json:"timed_thumbnails"`
+			} `json:"disposition"`
+			Tags struct {
 				Language string `json:"language"`
 				Title    string `json:"title"`
-			} `json:"stream_tags"`
+			} `json:"tags"`
 		} `json:"streams"`
 		Format struct {
 			Duration string `json:"duration"`
@@ -93,11 +120,20 @@ func runFFprobe(ctx context.Context, ffprobe, path string) (*ProbeResult, error)
 	res := &ProbeResult{}
 	res.Duration, _ = strconv.ParseFloat(probe.Format.Duration, 64)
 	for _, st := range probe.Streams {
-		if st.CodecType == "video" && res.VCodec == "" {
-			res.VCodec, res.Width, res.Height = st.CodecName, st.Width, st.Height
+		duration, _ := strconv.ParseFloat(st.Duration, 64)
+		if st.CodecType == "video" && st.Disposition.Attached == 0 && st.Disposition.Thumbnail == 0 {
+			frames, _ := strconv.ParseInt(st.Frames, 10, 64)
+			res.Video = append(res.Video, videoProbeStream{Codec: st.CodecName, PixFmt: st.PixFmt, Width: st.Width, Height: st.Height, Frames: frames, Duration: duration})
+			if res.VCodec == "" {
+				res.VCodec, res.PixFmt, res.Width, res.Height = st.CodecName, st.PixFmt, st.Width, st.Height
+			}
 		}
-		if st.CodecType == "audio" && res.ACodec == "" {
-			res.ACodec = st.CodecName
+		if st.CodecType == "audio" {
+			bitRate, _ := strconv.ParseInt(st.BitRate, 10, 64)
+			res.Audio = append(res.Audio, audioProbeStream{Language: st.Tags.Language, Title: st.Tags.Title, Codec: st.CodecName, Channels: st.Channels, BitRate: bitRate, Duration: duration})
+			if res.ACodec == "" {
+				res.ACodec = st.CodecName
+			}
 		}
 		if st.CodecType == "subtitle" {
 			res.Subs = append(res.Subs, index.SubStream{

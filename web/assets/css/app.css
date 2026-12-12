@@ -265,6 +265,12 @@ body:has(.player.xgplayer-fullscreen-parent) { overflow: hidden; }
 .player.controls-hidden .xgplayer-controls { opacity: 0; visibility: hidden; pointer-events: none; }
 .player .p-bottom { bottom: calc(48px + env(safe-area-inset-bottom)); z-index: 12; padding-top: 4px; padding-bottom: 4px; }
 .player .p-top { z-index: 12; }
+.player.xgplayer-fullscreen-parent :is(.p-top, .p-bottom) {
+  padding-left: calc(16px + env(safe-area-inset-left));
+  padding-right: calc(16px + env(safe-area-inset-right));
+}
+.player.xgplayer-fullscreen-parent xg-left-grid { padding-left: env(safe-area-inset-left); }
+.player.xgplayer-fullscreen-parent xg-right-grid { padding-right: env(safe-area-inset-right); }
 .player .sub-menu, .player .resume-tip, .player .hud, .player .center-note { z-index: 15; }
 #gesture {
   position: absolute; inset: 0; z-index: 2;

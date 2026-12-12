@@ -219,6 +219,89 @@ func buildGUIMux(a *app, quit func()) *http.ServeMux {
 		}
 		return true
 	}
+	var machine machineLoad
+	scanSlot := make(chan struct{}, 1)
+	mux.HandleFunc("POST /gui/api/monitor", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		report := a.srv.Monitor()
+		report["load"] = machine.sample()
+		jwt(w, report)
+	})
+	mux.HandleFunc("POST /gui/api/jobs/stop", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		var body struct{ ID string }
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body.ID == "" {
+			http.Error(w, "invalid job", 400)
+			return
+		}
+		a.tr.Stop(body.ID)
+		jwt(w, true)
+	})
+	mux.HandleFunc("POST /gui/api/storage", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		var body struct{ Check bool }
+		if json.NewDecoder(r.Body).Decode(&body) != nil {
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		if body.Check {
+			select {
+			case scanSlot <- struct{}{}:
+				defer func() { <-scanSlot }()
+			default:
+				w.WriteHeader(409)
+				return
+			}
+		}
+		jwt(w, a.store.Storage(r.Context(), body.Check))
+	})
+	mux.HandleFunc("POST /gui/api/cleanup", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		var body struct{ Kind, Token string }
+		if json.NewDecoder(r.Body).Decode(&body) != nil || (body.Kind != "cache" && body.Kind != "compat") {
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		jwt(w, a.srv.Cleanup(body.Kind, body.Token))
+	})
+	compatState := func(w http.ResponseWriter) {
+		jwt(w, map[string]any{"queue": a.srv.CompatibilitySnapshot()})
+	}
+	mux.HandleFunc("POST /gui/api/compat/state", func(w http.ResponseWriter, r *http.Request) {
+		if requireLocalPost(w, r) {
+			compatState(w)
+		}
+	})
+	mux.HandleFunc("POST /gui/api/compat/open", func(w http.ResponseWriter, r *http.Request) {
+		if requireLocalPost(w, r) {
+			a.srv.ImportCompatibilityHistory()
+			compatState(w)
+		}
+	})
+	mux.HandleFunc("POST /gui/api/compat/start", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		if err := a.srv.StartCompatibility(); err != nil {
+			jerr(w, err.Error())
+			return
+		}
+		compatState(w)
+	})
+	mux.HandleFunc("POST /gui/api/compat/stop", func(w http.ResponseWriter, r *http.Request) {
+		if requireLocalPost(w, r) {
+			a.srv.StopCompatibility()
+			compatState(w)
+		}
+	})
 	mux.HandleFunc("/gui/api/update/check", func(w http.ResponseWriter, r *http.Request) {
 		if !requireLocalPost(w, r) {
 			return
@@ -417,6 +500,68 @@ func buildGUIMux(a *app, quit func()) *http.ServeMux {
 		}
 		jwt(w, guiState(a))
 	})
+	mux.HandleFunc("POST /gui/api/gpu/detect", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		result := a.tr.DetectGPU(r.Context())
+		a.logger.Printf("GPU detection state=%s", result.State)
+		for _, device := range result.Devices {
+			a.logger.Printf("GPU detection encoder=%s device=%q driver=%q status=%s detail=%q", device.Encoder, device.Name, device.Driver, device.Status, device.Detail)
+		}
+		jwt(w, guiState(a))
+	})
+	mux.HandleFunc("POST /gui/api/gpu/settings", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		var b struct {
+			Enabled *bool   `json:"enabled"`
+			Encoder *string `json:"encoder"`
+		}
+		if !body(w, r, &b) {
+			return
+		}
+		if b.Encoder != nil && !server.ValidGPUEncoder(*b.Encoder) {
+			jerrCode(w, "invalidRequest", "不支持此编码器")
+			return
+		}
+		if err := a.cfgM.Update(func(c *config.Config) {
+			if b.Enabled != nil {
+				c.GPUEnabled = *b.Enabled
+			}
+			if b.Encoder != nil {
+				c.GPUEncoder = *b.Encoder
+			}
+		}); err != nil {
+			jerrCode(w, "saveSettingFailed", err.Error())
+			return
+		}
+		jwt(w, guiState(a))
+	})
+	mux.HandleFunc("POST /gui/api/gpu/driver", func(w http.ResponseWriter, r *http.Request) {
+		if !requireLocalPost(w, r) {
+			return
+		}
+		var b struct {
+			Encoder string `json:"encoder"`
+		}
+		if !body(w, r, &b) {
+			return
+		}
+		links := map[string]string{
+			"h264_nvenc": "https://www.nvidia.com/en-us/drivers/",
+			"h264_qsv":   "https://www.intel.com/content/www/us/en/support/detect.html",
+			"h264_amf":   "https://www.amd.com/en/support/download/drivers.html",
+		}
+		url := links[b.Encoder]
+		if url == "" {
+			jerrCode(w, "invalidRequest", "不支持此编码器")
+			return
+		}
+		shellOpen(url)
+		jwt(w, struct{}{})
+	})
 	mux.HandleFunc("/gui/api/pickdir", func(w http.ResponseWriter, r *http.Request) {
 		copy := guiLocales[guiLanguage(a.cfgM.Get().Language)]
 		jwt(w, map[string]any{"path": pickFolderDialog(copy.pickFolder)})
@@ -465,7 +610,8 @@ func guiState(a *app) map[string]any {
 		"update":     guiUpdater.snapshot(),
 		"port":       c.Port, "autoStart": c.AutoStart,
 		"language": guiLanguage(c.Language),
-		"ffmpeg":   a.tc.FFmpegOK(), "ffmpegPath": a.tc.FFmpeg,
+		"ffmpeg":   a.tc.FFmpegOK(), "ffmpegPath": a.tc.FFmpeg, "ffprobe": a.tc.FFprobeOK(),
+		"gpu": a.tr.GPUStatus(), "gpuEnabled": c.GPUEnabled, "gpuEncoder": c.GPUEncoder,
 		"scanning": a.store.AnyScanning(), "folders": folders, "media": media,
 		"libs": libJSON,
 	}

@@ -1,8 +1,8 @@
-// 搜索页：后端分页的媒体文件名搜索
+// 搜索页：合集和媒体独立分页
 import { t } from '../i18n.js'
 import { api } from '../api.js'
 import { actorFilterMarkup, bindActorFilter } from '../actor-filter.js'
-import { mediaCard } from '../cards.js'
+import { folderCard, mediaCard } from '../cards.js'
 import { returnHomeHref, routeQuery, searchHref } from '../navigation.js'
 import { pageSize, pager } from '../pagination.js'
 import { skeleton, emptyHTML, sortBarEl } from '../util.js'
@@ -14,6 +14,7 @@ export function SearchView(app, viewState) {
   let actor = ''
   let sort = viewState?.sort ?? { key: 'relevance', order: 'desc' }
   let activePage = viewState?.page ?? 1
+  let activeFolderPage = viewState?.folderPage ?? 1
   let inputTimer
   let request
 
@@ -23,11 +24,17 @@ export function SearchView(app, viewState) {
       <div class="library-content">
         <div class="page-head">
           <h2 id="qtitle"></h2>
-          <span class="count" id="count"></span>
           <span class="spacer"></span>
           <span id="sortSlot"></span>
         </div>
-        <div id="grid" class="grid"></div>
+        <section id="foldersWrap" hidden>
+          <h3 class="section-title" id="folderCount"></h3>
+          <div id="fgrid" class="grid"></div>
+        </section>
+        <section>
+          <h3 class="section-title" id="mediaTitle" hidden>${t('media')} <span class="count" id="count"></span></h3>
+          <div id="grid" class="grid"></div>
+        </section>
       </div>
     </div>
   </div>`
@@ -39,30 +46,50 @@ export function SearchView(app, viewState) {
     onSelect: selectActor, allLabel: t('allSearchResults'), alwaysVisible: true, initial: viewState,
   })
   actors.render([], routeQuery().get('actor') || '')
-  const pages = pager(load, t('searchPagination'))
+  const folders = $('#fgrid')
+  const folderPages = pager(next => load(activePage, next), t('collectionPagination'))
+  folders.after(folderPages.nav)
+  const pages = pager(next => load(next, activeFolderPage), t('searchPagination'))
   grid.after(pages.nav)
 
-  async function load(page = 1) {
+  async function load(page = 1, folderPage = 1) {
     activePage = page
+    activeFolderPage = folderPage
     request?.abort()
     const controller = new AbortController()
     request = controller
     $('#qtitle').textContent = t('queryTitle', { query: q })
-    $('#count').textContent = ''
+    $('#foldersWrap').hidden = true
+    $('#mediaTitle').hidden = true
+    pages.nav.hidden = true
+    folders.replaceChildren()
     grid.classList.remove('list-empty')
-    const query = new URLSearchParams({ q, page, size: pageSize, sort: sort.key, order: sort.order })
+    const query = new URLSearchParams({ q, page, folderPage, size: pageSize, sort: sort.key, order: sort.order })
     if (actor) query.set('actor', actor)
     grid.innerHTML = skeleton(8, true)
     try {
       const data = await api(`/api/search?${query}`, { signal: controller.signal })
       if (controller.signal.aborted) return
-      if (page > 1 && !data.items.length) return load(Math.max(1, Math.ceil(data.total / data.size)))
+      const collections = data.collections
+      const matches = collections?.folders ?? []
+      const validPage = data.items.length ? page : Math.max(1, Math.min(page, Math.ceil(data.total / pageSize)))
+      const validFolderPage = matches.length ? folderPage :
+        Math.max(1, Math.min(folderPage, Math.ceil((collections?.total ?? 0) / pageSize)))
+      if (validPage !== page || validFolderPage !== folderPage) return load(validPage, validFolderPage)
       const matchingActors = data.actors ?? []
       actors.render(matchingActors, actor, matchingActors.length ? '' : t('noSearchActors'))
+      if (matches.length) {
+        $('#folderCount').textContent = t('collectionCount', { count: collections.total })
+        folders.innerHTML = matches.map(folder => folderCard(folder, { newTab: true })).join('')
+        folderPages.update(collections.page, collections.total, collections.size)
+        $('#foldersWrap').hidden = false
+      }
+      $('#mediaTitle').hidden = !data.items.length
       $('#count').textContent = t('resultCount', { count: data.total })
-      grid.classList.toggle('list-empty', !data.items.length)
-      grid.innerHTML = data.items.length ? data.items.map(item => mediaCard(item, { newTab: true })).join('')
-        : emptyHTML(t('noResults'), t('tryKeyword'), 'search')
+      const empty = !matches.length && !data.items.length
+      grid.classList.toggle('list-empty', empty)
+      grid.innerHTML = empty ? emptyHTML(t('noResults'), t('tryKeyword'), 'search')
+        : data.items.map(item => mediaCard(item, { newTab: true })).join('')
       pages.update(data.page, data.total, data.size)
     } catch (error) {
       if (controller.signal.aborted) return
@@ -112,7 +139,7 @@ export function SearchView(app, viewState) {
     actor = nextActor
     input.value = first ? viewState?.draft ?? q : q
     actors.select(actor)
-    load(first ? activePage : 1)
+    load(first ? activePage : 1, first ? activeFolderPage : 1)
   }
 
   input.addEventListener('input', onInput)
@@ -121,7 +148,7 @@ export function SearchView(app, viewState) {
   return {
     updateRoute,
     cancelPendingSearch() { clearTimeout(inputTimer) },
-    saveViewState() { return { ...actors.saveState(), draft: input.value, sort, page: activePage } },
+    saveViewState() { return { ...actors.saveState(), draft: input.value, sort, page: activePage, folderPage: activeFolderPage } },
     destroy() {
       clearTimeout(inputTimer)
       request?.abort()

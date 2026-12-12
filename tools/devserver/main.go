@@ -105,5 +105,6 @@ func main() {
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	<-quit
 	srv.StopListener()
+	srv.CloseCompatibility()
 	tr.Close()
 }

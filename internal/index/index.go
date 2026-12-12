@@ -89,6 +89,8 @@ type Folder struct {
 	ParentID   string
 	RelPath    string
 	Name       string
+	PyFull     string
+	PyInit     string
 	Mtime      time.Time
 	CoverID    string
 	VideoCount int
@@ -132,6 +134,7 @@ func NewID(root, rel string) string {
 type Store struct {
 	mu      sync.RWMutex
 	dataDir string
+	added   map[string]int64
 
 	libs    map[string]*LibraryState
 	folders map[string]*Folder
@@ -165,6 +168,11 @@ func New(dataDir string) (*Store, error) {
 		childMedia:   map[string][]string{},
 		probeCache:   map[string]*ProbeInfo{},
 		probeStop:    make(chan struct{}),
+	}
+	raw, _ := os.ReadFile(filepath.Join(dataDir, "added.json"))
+	_ = json.Unmarshal(raw, &s.added)
+	if s.added == nil {
+		s.added = map[string]int64{}
 	}
 	s.loadProbeCache()
 	s.probeWG.Add(1)
@@ -708,7 +716,7 @@ func (s *Store) Siblings(mediaID string) (prev, next *Sibling) {
 	}
 	var same []string
 	for _, id := range s.childMedia[m.FolderID] {
-		if s.media[id].Kind == m.Kind {
+		if other := s.media[id]; other.Kind == m.Kind && other.LibraryID == m.LibraryID {
 			same = append(same, id)
 		}
 	}

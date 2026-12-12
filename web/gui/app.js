@@ -91,6 +91,16 @@ function renderAddresses(s) {
   ]
   if (!addresses.length) list.textContent = t('serverNotRunning')
   for (const [label, address] of addresses) {
+    if (s.urls.includes(address) && typeof qrcode === 'function') {
+      const qr = qrcode(0, 'M')
+      qr.addData(address)
+      qr.make()
+      const image = new Image()
+      image.src = qr.createDataURL(5, 20)
+      image.alt = label + ' QR'
+      image.style.cssText = 'display:block;margin:8px auto'
+      list.append(image)
+    }
     const row = document.createElement('div')
     row.className = 'connection-row'
     const details = document.createElement('div')
@@ -147,6 +157,8 @@ function render(s) {
   if (!previous) $('languageSelect').disabled = false
   if (!$('languageSelect').disabled) $('languageSelect').value = consoleLanguages[localeIndex]
   text($('ffText'), s.ffmpeg ? t('ffmpegReady', { path: s.ffmpegPath }) : t('ffmpegMissing'))
+  renderGPU(s)
+  if (localeChanged && compatState) renderCompatibility(compatState)
   const update = s.update
   text($('currentVersion'), 'v' + update.current)
   const updateMessages = {
@@ -449,6 +461,193 @@ $('languageSelect').onchange = async event => {
   select.disabled = false
   select.value = consoleLanguages[localeIndex]
 }
+
+let compatState = null
+let compatBusy = false
+let compatPoll = null
+let compatRows = ''
+
+function copyBytes(item) {
+  return item.status === 'ready' && Number.isFinite(item.outputSize) && item.outputSize > 0 ? item.outputSize : 0
+}
+
+function formatCopySize(bytes) {
+  if (!bytes) return '—'
+  const mib = bytes / (1024 ** 2)
+  if (mib < 0.001) return '<0.001 MiB'
+  return mib >= 1024 ? count.format(mib / 1024) + ' GiB' : count.format(mib) + ' MiB'
+}
+
+function renderCompatibility(result) {
+  if (!result?.queue) return
+  const previous = compatState
+  const q = result.queue
+  compatState = result
+  const runnable = q.items.filter(item => item.status === 'pending' || item.status === 'failed').length
+  const finished = q.items.filter(item => item.status === 'ready').length
+  const canConvert = state?.ffmpeg && state.ffprobe
+  $('btnCompatStart').disabled = compatBusy || !runnable || !canConvert
+  $('btnCompatStart').hidden = q.active
+  $('btnCompatStop').disabled = compatBusy
+  $('btnCompatStop').hidden = !q.active
+  $('btnCompatClose').textContent = t(q.active ? 'coverHide' : 'close')
+  const progress = $('compatProgress')
+  progress.hidden = !q.active
+  if (q.percent >= 0) progress.value = q.percent
+  else progress.removeAttribute('value')
+  let status = q.error
+  if (!status && q.active) {
+    status = t(q.verifying ? 'compatVerifying' : 'compatRunning', { name: q.current || '—', completed: q.completed, total: q.total })
+  }
+  if (!status) {
+    status = runnable && !canConvert ? t('compatToolsMissing') :
+      q.items.length ? t('compatSummary', { pending: runnable, ready: finished }) : t('compatEmpty')
+  }
+  if (finished) {
+    const bytes = q.items.reduce((sum, item) => sum + copyBytes(item), 0)
+    status += ' · ' + t('compatSize', { size: formatCopySize(bytes) })
+  }
+  text($('compatStatus'), status)
+
+  const signature = JSON.stringify([q.items.map(item => [item.id,item.name,item.status,item.error,item.encoder,item.outputName,item.outputSize]), localeIndex])
+  if (compatRows !== signature) {
+    compatRows = signature
+    const keys = { pending: 'compatPending', running: 'compatConverting', ready: 'compatReady', failed: 'compatFailed' }
+    $('compatItems').replaceChildren(...q.items.map(item => {
+      const row = document.createElement('li')
+      const name = document.createElement('strong')
+      name.textContent = item.name
+      const detail = document.createElement('p')
+      detail.className = 'muted'
+      const size = item.status === 'ready' ? formatCopySize(copyBytes(item)) : ''
+      detail.textContent = [t(keys[item.status] || 'compatPending'), size, item.encoder, item.outputName, item.error].filter(Boolean).join(' · ')
+      row.append(name, detail)
+      return row
+    }))
+  }
+  if (previous?.queue.active && !q.active && !$('compatDialog').open) {
+    toast(t(q.completed === q.total ? 'compatFinished' : 'compatStopped'), !!q.error)
+  }
+}
+
+function pollCompatibility() {
+  clearTimeout(compatPoll)
+  if (!$('compatDialog').open && !compatState?.queue.active) return
+  compatPoll = setTimeout(async () => {
+    if (!compatBusy) {
+      const previous = compatState
+      try {
+        const result = await api('compat/state')
+        if (!compatBusy && compatState === previous) renderCompatibility(result)
+      } catch (error) { console.error(error) }
+    }
+    pollCompatibility()
+  }, 1200)
+}
+
+async function compatAction(name) {
+  compatBusy = true
+  renderCompatibility(compatState)
+  try { renderCompatibility(await api(`compat/${name}`)) }
+  catch (error) { toast(error.message, true) }
+  finally {
+    compatBusy = false
+    renderCompatibility(compatState)
+    pollCompatibility()
+  }
+}
+
+$('btnCompat').onclick = () => {
+  $('compatDialog').showModal()
+  compatAction('open')
+}
+$('compatDialog').addEventListener('close', () => {
+  if (compatState?.queue.active) toast(t('compatBackground'))
+  pollCompatibility()
+})
+$('btnCompatStart').onclick = () => compatAction('start')
+$('btnCompatStop').onclick = () => compatAction('stop')
+
+const gpuNames = { h264_nvenc: 'NVENC', h264_qsv: 'Quick Sync', h264_amf: 'AMF' }
+const gpuDeviceMessages = {
+  ready: 'gpuAvailable', driver: 'gpuDriverRequired', busy: 'gpuBusy', encoderMissing: 'gpuEncoderMissing',
+  timeout: 'gpuTimeout', probeFailed: 'gpuProbeFailed',
+}
+let gpuBusy = false
+let gpuSignature = ''
+
+function renderGPU(s) {
+  const snapshot = s.gpu
+  if (!snapshot) return
+  const devices = snapshot.devices || []
+  const preference = s.gpuEncoder || ''
+  const selected = devices.find(device => device.status === 'ready' && (!preference || device.encoder === preference))
+  const pending = gpuBusy || snapshot.state === 'checking'
+  if (!gpuBusy) $('chkGPU').checked = !!s.gpuEnabled
+  $('chkGPU').disabled = pending
+  $('btnDetectGPU').disabled = pending
+  $('gpuEncoder').disabled = pending || !devices.some(device => device.status === 'ready')
+  const statusKey = {
+    checking: 'gpuChecking', untested: 'gpuUntested', noDevice: 'gpuNoDevice',
+    ffmpegMissing: 'gpuNoFFmpeg', ffmpegFailed: 'gpuFFmpegFailed', inventoryFailed: 'gpuInventoryFailed',
+    unsupportedPlatform: 'gpuUnsupported',
+  }[snapshot.state]
+  text($('gpuStatus'), statusKey ? t(statusKey) :
+    s.gpuEnabled && selected ? t('gpuUsing', { name: selected.name }) :
+      t(s.gpuEnabled ? 'gpuUsingCPU' : 'gpuOff'))
+
+  const signature = JSON.stringify([devices, preference, localeIndex])
+  if (signature === gpuSignature) return
+  gpuSignature = signature
+  const select = $('gpuEncoder')
+  select.replaceChildren(new Option(t('gpuAuto'), ''))
+  for (const d of devices) {
+    if (d.status === 'ready' || d.encoder === preference) {
+      const option = new Option(d.name, d.encoder)
+      option.disabled = d.status !== 'ready'
+      select.add(option)
+    }
+  }
+  select.value = preference
+  if (select.selectedIndex < 0) select.value = ''
+  const list = $('gpuDevices')
+  list.replaceChildren()
+  list.hidden = !devices.length
+  for (const d of devices) {
+    const row = document.createElement('li')
+    row.textContent = `${d.name} · ${gpuNames[d.encoder] || d.encoder} · ${t(gpuDeviceMessages[d.status] || 'gpuProbeFailed')}`
+    row.title = [d.driver, d.detail].filter(Boolean).join(' · ')
+    if (d.status === 'driver') {
+      const download = document.createElement('button')
+      download.type = 'button'
+      download.className = 'btn border'
+      download.textContent = t('gpuDriverLink')
+      download.onclick = () => api('gpu/driver', { encoder: d.encoder }).catch(error => toast(error.message, true))
+      row.append(download)
+    }
+    list.append(row)
+  }
+}
+
+async function changeGPU(settings) {
+  gpuBusy = true
+  renderGPU(state)
+  try {
+    if (settings) render(await api('gpu/settings', settings))
+    if (!settings || (settings.enabled && state.gpu.state === 'untested')) {
+      text($('gpuStatus'), t('gpuChecking'))
+      render(await api('gpu/detect'))
+    }
+  } catch (error) { toast(error.message, true) }
+  finally {
+    gpuBusy = false
+    renderGPU(state)
+  }
+}
+
+$('chkGPU').onchange = event => changeGPU({ enabled: event.target.checked })
+$('gpuEncoder').onchange = event => changeGPU({ encoder: event.target.value })
+$('btnDetectGPU').onclick = () => changeGPU()
 
 $('btnCheckUpdate').onclick = async () => {
   $('btnCheckUpdate').disabled = true

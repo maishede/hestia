@@ -4,6 +4,12 @@
 
 Hestia is a self-hosted home media server for Windows, macOS, and Linux. It brings videos and photos from local drives and folders into one library. Search, browse, and watch from a phone or computer on the same local network. It supports SRT and ASS subtitles, resume playback, and on-demand FFmpeg transcoding.
 
+## Using v0.5.0
+
+- Home includes root files, shuffle and recent imports. Filter by path, tag, type, size, external subtitles and watch status.
+- Use **•••** in the player for lists, tags, autoplay, sleep timer and subtitles. Lists, history, watched status and preferences stay in this browser. Resume positions still sync through the server. Audio switching and resolution caps use FFmpeg. Picture in picture requires browser support.
+- Windows rescans changed libraries after a quiet period. Other platforms refresh every ten minutes. The Windows console includes offline QR codes and a monitor for recent IPs, send rates, CPU, memory, playback sessions and storage. Duplicate checks compare SHA-256 hashes without deleting files. Cleanup requires confirmation and targets generated cache files or verified compatible copies.
+
 ## Quick start
 
 ### Windows
@@ -34,14 +40,18 @@ Library root
 ```
 
 - `poster.jpg` can serve as the collection cover. An image with the same base name as a video, such as `Alice-Far Away.jpg`, can be used on that video's card.
-- Search matches video and image filenames. It supports Chinese substring matches, full pinyin and initials, English letters in order with gaps, and space-separated terms.
+- Search matches folder names and video and image filenames. It supports Chinese substring matches, full pinyin and initials, English letters in order with gaps, and space-separated terms. Collections appear above media, with separate page controls for each group. Filtering by cast shows only media.
 - Sort files in a folder by name, date modified, or size. Sort search results by relevance or date modified.
 - Videos named `Cast-Title` appear in the cast filter. Use the sidebar on desktop or the dropdown on a phone. Search counts cast members across all matching results. Select × in the search box to return to all collections.
-- Files directly under the library root appear in search. Root-level videos that follow the naming convention also appear in the cast filter.
+- Search results show the library label for files in the library root. Previous and next stay within that library’s root. Root-level videos that follow the naming convention also appear in the cast filter.
 
 ## Playback and subtitles
 
+The player tries the original first. If playback fails or the audio track needs repair, it uses a verified MP4 copy when available. If the copy is missing or fails to play, the player tries remuxing and then live transcoding as needed.
+
 Hestia plays browser-compatible files directly, such as typical H.264 MP4 files. When conversion is needed, Hestia uses FFmpeg to create an HLS stream for the browser. External subtitles can share the video's base name or use a language suffix such as `.en.srt`. Supported embedded text subtitles are available in the player's CC menu. Resume playback uses the newer position recorded by the browser or the server.
+
+Clearing watch progress on the home page removes saved positions from this browser. Other devices ignore older positions the next time they open each video while connected to the server.
 
 | Input | Controls |
 |---|---|

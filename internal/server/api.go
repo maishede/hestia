@@ -76,7 +76,17 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	res := s.store.SearchByActor(qStr(r, "q"), qStr(r, "actor"), qInt(r, "page", 1), qInt(r, "size", 20), qStr(r, "sort"), qStr(r, "order"))
+	q, actor := qStr(r, "q"), qStr(r, "actor")
+	sortKey, order := qStr(r, "sort"), qStr(r, "order")
+	var res struct {
+		index.SearchResult
+		Collections *index.FolderPage `json:"collections,omitempty"`
+	}
+	res.SearchResult = s.store.SearchByActor(q, actor, qInt(r, "page", 1), qInt(r, "size", 20), sortKey, order)
+	if actor == "" {
+		folders := s.store.SearchFolders(q, qInt(r, "folderPage", 1), res.Size, sortKey, order)
+		res.Collections = &folders
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -114,16 +124,21 @@ func (s *Server) ensureProbed(w http.ResponseWriter, r *http.Request, id string)
 
 func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	m, _ := s.ensureProbed(w, r, id)
+	m, original := s.ensureProbed(w, r, id)
 	if m.ID == "" {
 		return
 	}
-	need, reason := DecidePlayback(m, r.UserAgent())
-	mode := "direct"
-	if need {
-		mode = "transcode"
+	_, reason := DecidePlayback(m, r.UserAgent())
+	originalStream := "/api/media/" + m.ID + "/stream"
+	stream := originalStream
+	compatible, hasCompatible := s.compat.readyItem(m.ID, original)
+	if hasCompatible {
+		stream = "/api/media/" + m.ID + "/compatible/" + compatible.Token
 	}
+	s.playbackTrace(r, id).logf("event=selected mode=%s reason=%q container=%q video=%q audio=%q width=%d height=%d probed=%t compatible=%t ua=%.256q",
+		"direct", reason, m.Ext, m.VCodec, m.ACodec, m.Width, m.Height, m.Probed, hasCompatible, r.UserAgent())
 	prev, next := s.store.Siblings(id)
+	_, clearedAt := s.prog.ResumeState(id)
 	folderName := ""
 	canDelete := false
 	if f, ok := s.store.GetFolder(m.FolderID); ok {
@@ -146,11 +161,16 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 		"mtime": m.Mtime, "duration": m.Duration,
 		"vcodec": m.VCodec, "acodec": m.ACodec, "width": m.Width, "height": m.Height,
 		"folderId": m.FolderID, "canDelete": canDelete, "deleteCodeRequired": folderName != "" && !canDelete,
-		"folderName": folderName,
-		"stream":     "/api/media/" + m.ID + "/stream",
+		"folderName":        folderName,
+		"stream":            stream,
+		"originalStream":    originalStream,
+		"progressClearedAt": clearedAt,
 		"playback": map[string]any{
-			"mode": mode, "reason": reason,
+			"mode": "direct", "reason": reason,
 			"transcodeAvailable": s.tc.FFmpegOK(),
+			"remuxAvailable":     s.tc.FFmpegOK() && s.tc.FFprobeOK(),
+			"repairAudio":        needsPlaybackAudioRepair(m.ACodec),
+			"compatible":         hasCompatible,
 		},
 		"subtitles": map[string]any{"external": extSubs, "embedded": embSubs},
 		"prev":      prev, "next": next,
@@ -169,8 +189,10 @@ func (s *Server) handleTranscodeReserve(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	defer endRead()
+	trace := s.playbackTrace(r, id)
 	sid, err := s.tr.Reserve(id)
 	if err != nil {
+		trace.logf("event=transcode_reserve_failed status=%d", http.StatusServiceUnavailable)
 		errJSON(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
@@ -180,7 +202,9 @@ func (s *Server) handleTranscodeReserve(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := writeJSON(w, http.StatusOK, map[string]string{"sessionId": sid}); err != nil {
 		s.tr.Stop(sid)
+		return
 	}
+	trace.logf("event=transcode_reserved session=%s", sid)
 }
 
 func (s *Server) handleTranscodeStart(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +212,8 @@ func (s *Server) handleTranscodeStart(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Start     float64 `json:"start"`
 		SessionID string  `json:"sessionId"`
+		playbackOptions
+		ForceCPU bool `json:"forceCPU"`
 	}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -205,26 +231,53 @@ func (s *Server) handleTranscodeStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer endRead()
-	sess, err := s.tr.Start(ctx, id, body.Start, body.SessionID)
+	trace := s.playbackTrace(r, id)
+	started := time.Now()
+	trace.logf("event=transcode_requested position_s=%.2f", body.Start)
+	encoder := ""
+	if s.cfg != nil && !body.ForceCPU {
+		cfg := s.cfg.Get()
+		if cfg.GPUEnabled {
+			var reason string
+			encoder, reason = s.tr.gpu.detect(ctx, false).choose(cfg.GPUEncoder)
+			if encoder == "" {
+				if trace.logger == nil {
+					trace = playbackTrace{logger: s.logger, attempt: "-", mediaID: id}
+				}
+				trace.logf("event=gpu_fallback stage=selection preferred=%q reason=%q", cfg.GPUEncoder, reason)
+			}
+		}
+	}
+	if !body.valid() {
+		errJSON(w, 400, "Invalid playback options")
+		return
+	}
+	sess, err := s.tr.startWithEncoder(ctx, id, body.Start, body.SessionID, trace, encoder, body.playbackOptions)
 	if err != nil {
 		if mediaReadCanceled(ctx, w, r) {
+			trace.logf("event=transcode_canceled elapsed_ms=%d", time.Since(started).Milliseconds())
 			return
 		}
 		if errors.Is(err, errReservationGone) || errors.Is(err, errTranscodeStopped) {
+			trace.logf("event=transcode_failed status=%d reason=%q", http.StatusGone, err)
 			errJSON(w, http.StatusGone, err.Error())
 			return
 		}
+		trace.logf("event=transcode_failed status=%d elapsed_ms=%d", http.StatusServiceUnavailable, time.Since(started).Milliseconds())
 		errJSON(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
+	trace.logf("event=hls_playlist_ready session=%s position_s=%.2f elapsed_ms=%d", sess.ID, sess.Start, time.Since(started).Milliseconds())
 	if mediaReadCanceled(ctx, w, r) {
 		s.tr.Stop(sess.ID)
 		return
 	}
 	if err := writeJSON(w, http.StatusOK, map[string]any{
-		"sessionId": sess.ID,
-		"url":       "/api/transcode/" + sess.ID + "/index.m3u8",
-		"start":     sess.Start,
+		"sessionId":   sess.ID,
+		"url":         "/api/transcode/" + sess.ID + "/index.m3u8",
+		"start":       sess.Start,
+		"encoder":     sess.Encoder,
+		"cpuFallback": sess.CPUFallback,
 	}); err != nil {
 		s.tr.Stop(sess.ID)
 	}
@@ -234,6 +287,11 @@ func (s *Server) handleTranscodeFile(w http.ResponseWriter, r *http.Request) {
 	sid, name := r.PathValue("sid"), r.PathValue("file")
 	p, err := s.tr.Serve(sid, name)
 	if err != nil {
+		if errors.Is(err, errGPUTranscodeFailed) {
+			w.Header().Set("Cache-Control", "no-store")
+			errJSON(w, http.StatusGone, err.Error())
+			return
+		}
 		errJSON(w, http.StatusNotFound, "转码会话不存在或已结束")
 		return
 	}
@@ -263,7 +321,12 @@ func (s *Server) handleTranscodeFile(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusInternalServerError, "无法读取转码分片")
 		return
 	}
-	w.Header().Set("Content-Type", "video/mp2t")
+	if name == remuxFilename {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "no-store")
+	} else {
+		w.Header().Set("Content-Type", "video/mp2t")
+	}
 	s.serveTranscodeContent(w, r, sid, name, st.ModTime(), f)
 }
 
@@ -272,27 +335,29 @@ func (s *Server) serveTranscodeContent(w http.ResponseWriter, r *http.Request, s
 		http.ServeContent(w, r, name, modified, content)
 		return
 	}
-	response := &transcodeReadResponse{ResponseWriter: w}
+	response := &mediaReadResponse{ResponseWriter: w}
 	http.ServeContent(response, r, name, modified, content)
 	if (response.status == http.StatusOK || response.status == http.StatusPartialContent) &&
 		response.written > 0 && !response.failed && r.Context().Err() == nil {
-		s.tr.markRead(sid)
+		s.tr.markRead(sid, name)
 	}
 }
 
-type transcodeReadResponse struct {
+type mediaReadResponse struct {
 	http.ResponseWriter
 	status  int
 	written int64
 	failed  bool
 }
 
-func (w *transcodeReadResponse) WriteHeader(status int) {
+func (w *mediaReadResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *mediaReadResponse) WriteHeader(status int) {
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
 
-func (w *transcodeReadResponse) Write(data []byte) (int, error) {
+func (w *mediaReadResponse) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
 	w.written += int64(n)
 	w.failed = w.failed || err != nil || n != len(data)
@@ -300,7 +365,7 @@ func (w *transcodeReadResponse) Write(data []byte) (int, error) {
 }
 
 // Preserve the underlying HTTP writer's fast path for file responses.
-func (w *transcodeReadResponse) ReadFrom(r io.Reader) (int64, error) {
+func (w *mediaReadResponse) ReadFrom(r io.Reader) (int64, error) {
 	n, err := io.Copy(w.ResponseWriter, r)
 	w.written += n
 	w.failed = w.failed || err != nil
@@ -316,31 +381,42 @@ func (s *Server) handleTranscodeStop(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleProgressSet(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		MediaID  string  `json:"mediaId"`
-		Position float64 `json:"position"`
-		Duration float64 `json:"duration"`
-		Device   string  `json:"device"`
-		Name     string  `json:"name"`
-		Folder   string  `json:"folder"`
+		MediaID   string  `json:"mediaId"`
+		Position  float64 `json:"position"`
+		ClearedAt *int64  `json:"clearedAt"`
+		Duration  float64 `json:"duration"`
+		Device    string  `json:"device"`
+		Name      string  `json:"name"`
+		Folder    string  `json:"folder"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.MediaID == "" {
 		errJSON(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	s.prog.Set(progress.Entry{
+	if clearedAt, ok := s.prog.SetIfCurrent(progress.Entry{
 		MediaID: body.MediaID, Position: body.Position, Duration: body.Duration,
 		Device: body.Device, Name: body.Name, Folder: body.Folder,
-	})
+	}, body.ClearedAt); !ok {
+		writeJSON(w, http.StatusConflict, map[string]int64{"clearedAt": clearedAt})
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleProgressGet(w http.ResponseWriter, r *http.Request) {
-	e, ok := s.prog.Get(r.PathValue("id"))
-	if !ok {
-		writeJSON(w, http.StatusOK, map[string]any{"position": 0, "updatedAt": 0})
+	e, clearedAt := s.prog.ResumeState(r.PathValue("id"))
+	if e.MediaID == "" {
+		result := map[string]any{"position": 0, "updatedAt": 0}
+		if clearedAt > 0 {
+			result["clearedAt"] = clearedAt
+		}
+		writeJSON(w, http.StatusOK, result)
 		return
 	}
-	writeJSON(w, http.StatusOK, e)
+	writeJSON(w, http.StatusOK, struct {
+		progress.Entry
+		ClearedAt int64 `json:"clearedAt,omitempty"`
+	}{e, clearedAt})
 }
 
 func (s *Server) handleProgressRecent(w http.ResponseWriter, r *http.Request) {

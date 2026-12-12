@@ -119,6 +119,7 @@ async function main() {
     console.log('PASS direct playback, subtitles, touch gestures and progress synchronization')
 
     const initialResponse = page.waitForResponse(r => r.url().endsWith(`/api/media/${transcodeID}/transcode`) && r.request().method() === 'POST')
+    await require('./force-hls.cjs')(page, transcodeID)
     await page.goto(`${base}/#/play/${transcodeID}`)
     const initialSession = await (await initialResponse).json()
     await page.waitForFunction(() => document.querySelector('video')?.currentTime > 1, null, { timeout: 45000 })

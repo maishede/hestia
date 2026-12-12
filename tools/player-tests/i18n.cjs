@@ -20,6 +20,7 @@ test('web language changes update the active view and survive reloads', async t 
     '/api/actors/videos': { items: [movie], total: 1, page: 1, size: 20 },
     '/api/progress/recent': { items: [] },
     '/api/progress/video': {},
+    '/api/media/video/playback-event': {},
     '/api/folders': { folders: [], total: 0, page: 1, size: 20 },
     '/api/search': { items: [movie], total: 1, page: 1, size: 20 },
     '/api/media/video': {

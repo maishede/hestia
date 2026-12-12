@@ -22,6 +22,8 @@ type Config struct {
 	OpenBrowser bool      `json:"openBrowser"`
 	AutoStart   bool      `json:"autoStart"`
 	Language    string    `json:"language,omitempty"`
+	GPUEnabled  bool      `json:"gpuEnabled,omitempty"`
+	GPUEncoder  string    `json:"gpuEncoder,omitempty"`
 	Libraries   []Library `json:"libraries"`
 }
 

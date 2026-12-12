@@ -12,6 +12,7 @@ async function main() {
   const browser = await chromium.launch({ executablePath, headless: true, args: ['--autoplay-policy=no-user-gesture-required'] })
   const context = await browser.newContext()
   const page = await context.newPage()
+  await require('./force-hls.cjs')(page, media.id)
   let releaseResponse, responseReady, sessionId
   const blocked = new Promise(resolve => { releaseResponse = resolve })
   const ready = new Promise(resolve => { responseReady = resolve })

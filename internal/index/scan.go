@@ -1,8 +1,10 @@
 package index
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -321,8 +323,17 @@ func (s *Store) walkLibrary(libID, root string) error {
 	}
 
 	// 拼音键
+	for _, df := range drafts {
+		if !df.f.treeEmpty() {
+			df.f.PyFull, df.f.PyInit = PinyinKeys(df.f.Name)
+		}
+	}
 	for _, m := range medias {
-		m.PyFull, m.PyInit = PinyinKeys(m.Name)
+		if old, ok := s.GetMedia(m.ID); ok && old.Name == m.Name {
+			m.PyFull, m.PyInit = old.PyFull, old.PyInit
+		} else {
+			m.PyFull, m.PyInit = PinyinKeys(m.Name)
+		}
 		s.LookupProbeCache(root, m)
 	}
 	// ---- 原子提交 ----
@@ -332,12 +343,17 @@ func (s *Store) walkLibrary(libID, root string) error {
 		return nil
 	}
 	s.dropLibraryLocked(libID)
+	stamp, dirty := time.Now().UnixMilli(), false
 	for _, df := range drafts {
 		f := df.f
 		s.folders[f.ID] = &f
 	}
 	for _, m := range medias {
 		s.media[m.ID] = m
+		if s.added != nil && s.added[m.ID] == 0 {
+			s.added[m.ID] = stamp
+			dirty = true
+		}
 	}
 	for _, sub := range subtitles {
 		s.subs[sub.ID] = sub
@@ -345,6 +361,15 @@ func (s *Store) walkLibrary(libID, root string) error {
 	s.rebuildLocked()
 	s.mu.Unlock()
 
+	if dirty && s.dataDir != "" {
+		// scanMu serializes all writers of added.
+		if data, err := json.Marshal(s.added); err == nil {
+			path := filepath.Join(s.dataDir, "added.json")
+			if os.WriteFile(path+".tmp", data, 0600) == nil {
+				_ = os.Rename(path+".tmp", path)
+			}
+		}
+	}
 	s.setProgress(libID, len(medias))
 	return nil
 }

@@ -1,0 +1,21 @@
+.shelf { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 16px }
+.shelf-note { color:var(--muted); font-size:13px; margin-bottom:12px }
+.filters input:not([type=checkbox]), .filters select, .watch-options :is(input:not([type=checkbox]),select) {
+  background:#ffffff0c; color:inherit; border:1px solid #8886; border-radius:9px; padding:8px; max-width:100%; min-width:0; font:inherit
+}
+.filters input[type=number] { width:110px }
+.filters option,.watch-options option { background:#20232c; color:white }
+.watch-options { margin:auto; width:min(410px,94vw); max-height:88dvh; overflow:auto; border-radius:18px; background:#171920; color:white; padding:20px; border:1px solid #ffffff25; font-size:14px }
+.watch-options::backdrop { background:#0008 }
+.watch-options header,.watch-options form>label { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:12px }
+.watch-options .shelf { padding-block:12px; border-block:1px solid #fff2 }
+.watch-options .shelf>input { width:100% }
+.watch-options output { display:block; margin-top:14px; color:#b2bac8; font-size:13px }
+.player video::cue { font-size:var(--cue,4vmin) }
+.seek-preview { position:absolute; bottom:24px; transform:translateX(-50%); margin:0; text-align:center; pointer-events:none; color:white; background:#111e; border-radius:8px; overflow:hidden; font-size:12px; padding:4px; z-index:25 }
+.seek-preview img { width:136px; max-height:84px; object-fit:contain }
+@media(max-width:640px){
+  nav.shelf { flex-wrap:nowrap; overflow:auto; scrollbar-width:none }
+  nav.shelf a { flex:none }
+  .filters>* { flex:1 1 42% }
+}

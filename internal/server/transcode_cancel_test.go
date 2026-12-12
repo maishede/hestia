@@ -21,6 +21,33 @@ import (
 // The test binary acts as a slow ffmpeg process until it is killed.
 func init() {
 	if mode := os.Getenv("HESTIA_TEST_BLOCK_TRANSCODER_CHILD"); mode != "" {
+		if mode == "hardware-start-fails" || mode == "hardware-late-fails" {
+			var encoder string
+			for i, arg := range os.Args[:len(os.Args)-1] {
+				if arg == "-c:v" {
+					encoder = os.Args[i+1]
+					break
+				}
+			}
+			playlist := os.Args[len(os.Args)-1]
+			if mode == "hardware-late-fails" || encoder == "libx264" {
+				_ = os.WriteFile(playlist, []byte("#EXTM3U\n"), 0o644)
+			}
+			if encoder != "libx264" {
+				if mode == "hardware-late-fails" {
+					until := time.Now().Add(10 * time.Second)
+					for time.Now().Before(until) {
+						if _, err := os.Stat(filepath.Join(filepath.Dir(playlist), "fail-test")); err == nil {
+							break
+						}
+						time.Sleep(20 * time.Millisecond)
+					}
+				}
+				fmt.Fprintln(os.Stderr, "mock GPU failure")
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
 		if mode == "hold-source" {
 			for i, arg := range os.Args {
 				if arg == "-i" && i+1 < len(os.Args) {
@@ -38,6 +65,63 @@ func init() {
 		}
 		time.Sleep(time.Minute)
 		os.Exit(0)
+	}
+}
+
+func TestHardwareStartFailureRetriesCPUInSameReservation(t *testing.T) {
+	t.Setenv("HESTIA_TEST_BLOCK_TRANSCODER_CHILD", "hardware-start-fails")
+	ffmpeg, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, _, id := transcodeCancelFixture(t, ffmpeg)
+	sid, err := tr.Reserve(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	trace := playbackTrace{logger: log.New(&output, "", 0), mediaID: id, attempt: "test"}
+	session, err := tr.startWithEncoder(context.Background(), id, 12.5, sid, trace, "h264_nvenc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.ID != sid || session.Start != 12.5 || session.Encoder != "libx264" || !session.CPUFallback {
+		t.Fatalf("unexpected fallback session: %s %.2f %s %t", session.ID, session.Start, session.Encoder, session.CPUFallback)
+	}
+	if !bytes.Contains(output.Bytes(), []byte("event=gpu_fallback")) || !bytes.Contains(output.Bytes(), []byte("mock GPU failure")) {
+		t.Fatalf("missing fallback reason: %s", output.String())
+	}
+}
+
+func TestHardwareFailureAfterStartupSignalsCPURecovery(t *testing.T) {
+	t.Setenv("HESTIA_TEST_BLOCK_TRANSCODER_CHILD", "hardware-late-fails")
+	ffmpeg, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, httpServer, id := transcodeCancelFixture(t, ffmpeg)
+	session, err := tr.startWithEncoder(context.Background(), id, 0, "", playbackTrace{}, "h264_nvenc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if session.Encoder != "h264_nvenc" {
+		t.Fatalf("encoder = %q", session.Encoder)
+	}
+	if err := os.WriteFile(filepath.Join(session.Dir, "fail-test"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	<-session.done
+	req, err := http.NewRequest(http.MethodHead, httpServer.URL+"/api/transcode/"+session.ID+"/index.m3u8", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusGone {
+		t.Fatalf("status = %d, want CPU recovery signal", resp.StatusCode)
 	}
 }
 

@@ -21,6 +21,7 @@ async function main() {
   const context = await browser.newContext()
   const page = await context.newPage()
   try {
+    await require('./force-hls.cjs')(page, id)
     await page.goto(`${base}/#/play/${id}`)
     await page.waitForFunction(() => document.querySelector('video')?.currentTime > 1, null, { timeout: 45000 })
     let releaseFirst, firstSeen

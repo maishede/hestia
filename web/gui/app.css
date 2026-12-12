@@ -181,6 +181,13 @@ input::placeholder { color: var(--muted); }
 .setting-row p { margin-top: 3px; }
 .setting-detail { display: block; }
 .setting-detail .input-row { margin-top: 9px; flex-wrap: wrap; }
+.gpu-devices { margin: 9px 0 0; padding-left: 18px; }
+.gpu-devices li { margin-block: 5px; overflow-wrap: anywhere; }
+.gpu-devices .btn { margin-inline-start: 6px; }
+#compatStatus { margin-top: 12px; }
+#compatProgress { inline-size: 100%; accent-color: var(--accent); }
+#compatItems { list-style: none; padding: 0; margin: 8px 0 0; max-height: 28dvh; overflow: auto; }
+#compatItems li { border-bottom: 1px solid var(--line); padding-block: 8px; overflow-wrap: anywhere; }
 .setting-heading { display: flex; align-items: baseline; gap: 8px; }
 .version { color: var(--blue-dark); font-size: 12px; }
 progress { width: 100%; margin-top: 7px; accent-color: var(--blue); }

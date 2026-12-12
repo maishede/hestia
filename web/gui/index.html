@@ -23,6 +23,7 @@
 <header class="toolbar">
   <div class="brand"><img src="/img/logo.png" alt="">Hestia</div>
   <div class="toolbar-actions">
+    <button type="button" class="btn ghost" id="btnMonitor" data-label="monitor">运行概览</button>
     <button type="button" class="btn ghost" id="btnLog"><svg class="icon" aria-hidden="true"><use href="#i-log"/></svg><span data-label="logs">日志</span></button>
     <button type="button" class="btn ghost" id="btnSettings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg><span data-label="settings">设置</span></button>
   </div>
@@ -36,6 +37,7 @@
       <p id="statText" class="summary" data-label="loadingLibrary" role="status">正在读取媒体库…</p>
       <div class="library-actions">
         <button type="button" class="btn ghost" id="btnGenerateCovers" data-label="generateCovers" disabled>生成封面</button>
+        <button type="button" class="btn ghost" id="btnCompat" data-label="compatQueue">兼容队列</button>
         <button type="button" class="btn ghost rescan" id="btnRescan" disabled><svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg><span data-label="rescan">重新扫描</span></button>
       </div>
     </div>
@@ -124,6 +126,24 @@
   </div>
 </dialog>
 
+<dialog id="compatDialog" aria-labelledby="compatTitle">
+  <header class="modal-head">
+    <h2 id="compatTitle" data-label="compatQueue">兼容队列</h2>
+    <button type="button" class="btn ghost icon-only" data-close aria-label="关闭" data-label-aria="close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <div class="modal-body">
+    <p class="muted" data-label="compatIntro">自动收集直连失败、转码后成功播放的影片。兼容 MP4 通过校验后保存在原片旁，保留原片。</p>
+    <p class="muted" id="compatStatus" role="status">—</p>
+    <progress id="compatProgress" max="100" aria-label="当前影片转换进度" data-label-aria="compatProgress" hidden></progress>
+    <ul id="compatItems" aria-label="直连兼容队列" data-label-aria="compatQueue"></ul>
+    <div class="modal-actions">
+      <button type="button" class="btn ghost" data-close id="btnCompatClose" data-label="close">关闭</button>
+      <button type="button" class="btn ghost" id="btnCompatStop" data-label="coverStop" hidden>停止</button>
+      <button type="button" class="btn primary" id="btnCompatStart" data-label="coverStart" aria-describedby="compatStatus" disabled>开始</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="settingsDialog" aria-labelledby="settings-title">
   <header class="modal-head"><h2 id="settings-title" data-label="settings">设置</h2><button type="button" class="btn ghost icon-only" data-close aria-label="关闭" data-label-aria="close" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
   <div class="modal-body settings">
@@ -145,6 +165,19 @@
     </div>
     <div class="setting-row setting-detail"><h3>FFmpeg</h3><p id="ffText" class="muted">—</p></div>
     <div class="setting-row setting-detail">
+      <div class="setting-heading">
+        <h3><label for="chkGPU" data-label="gpuAcceleration">GPU 加速转码</label></h3>
+        <label class="switch"><input type="checkbox" id="chkGPU" role="switch" aria-describedby="gpuStatus" disabled><span aria-hidden="true"></span></label>
+      </div>
+      <p id="gpuStatus" class="muted" role="status">—</p>
+      <div class="input-row">
+        <label for="gpuEncoder" data-label="gpuEncoder">编码设备</label>
+        <select id="gpuEncoder" disabled><option value="" data-label="gpuAuto">自动选择</option></select>
+        <button type="button" class="btn border" id="btnDetectGPU" data-label="gpuDetect" disabled>检测显卡</button>
+      </div>
+      <ul id="gpuDevices" class="gpu-devices" hidden></ul>
+    </div>
+    <div class="setting-row setting-detail">
       <div class="setting-heading"><h3 data-label="updates">软件更新</h3><span class="version" id="currentVersion">—</span></div>
       <p id="updateText" class="muted" role="status">—</p>
       <progress id="updateProgress" max="100" aria-label="下载进度" data-label-aria="downloadProgress" hidden></progress>
@@ -153,7 +186,24 @@
   </div>
 </dialog>
 
+<dialog id="monitorDialog" aria-labelledby="monitorTitle" style="width:min(620px,94vw)">
+  <header class="modal-head"><h2 id="monitorTitle" data-label="monitor">运行概览</h2><button class="btn ghost" data-close aria-label="关闭" data-label-aria="close">×</button></header>
+  <div class="modal-body" style="overflow-wrap:anywhere;overflow:auto;max-height:72vh">
+    <strong id="loadStats"></strong>
+    <h3 data-label="recentClients"></h3><div id="deviceStats"></div>
+    <h3 data-label="transcodes"></h3><div id="sessionStats"></div>
+    <h3 data-label="storage"></h3><div id="spaceStats"></div>
+    <div class="input-row" style="flex-wrap:wrap;margin-block:12px">
+      <button class="btn border" id="duplicates" data-label="duplicates"></button>
+      <button class="btn border" id="cleanCache" data-label="cleanCache"></button>
+      <button class="btn border" id="cleanCompat" data-label="cleanCompat"></button>
+    </div>
+    <div id="spaceReport" style="white-space:pre-wrap" role="status"></div>
+  </div>
+</dialog>
+<script src="/qrcode.js"></script>
 <script src="/i18n.js"></script>
 <script src="/app.js"></script>
+<script src="/monitor.js"></script>
 </body>
 </html>

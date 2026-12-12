@@ -97,6 +97,7 @@ func main() {
 		appliedPort:    -1,
 	}
 	a.apply(cfgM.Get())
+	store.WatchLibraries()
 	cfgM.OnChange(a.apply)
 	runApp(a, finishStartup)
 }
@@ -107,6 +108,7 @@ func fatal(l *log.Logger, format string, v ...any) {
 }
 
 func (a *app) shutdown() {
+	a.srv.CloseCompatibility()
 	a.tr.Close()
 	a.store.Close()
 	a.prog.Close()
@@ -205,10 +207,22 @@ func openBrowser(url string) { shellOpen(url) }
 // ---- 滚动日志 ----
 
 func newRotatingLogger(dataDir string) *log.Logger {
-	return log.New(io.MultiWriter(os.Stdout, &rotatingWriter{
+	file := &rotatingWriter{
 		dir: filepath.Join(dataDir, "logs"), name: "hestia.log",
 		maxBytes: 5 << 20, keep: 3,
-	}), "", log.Ltime)
+	}
+	return log.New(logOutputs{file: file, console: os.Stdout}, "", log.LstdFlags)
+}
+
+type logOutputs struct {
+	file, console io.Writer
+}
+
+func (w logOutputs) Write(p []byte) (int, error) {
+	n, err := w.file.Write(p)
+	// A Windows GUI process can have an invalid standard output handle.
+	_, _ = w.console.Write(p)
+	return n, err
 }
 
 type rotatingWriter struct {

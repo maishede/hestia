@@ -8,7 +8,9 @@ import { language, setLanguage, t } from './i18n.js'
 import { homeHref, returnHomeHref, routeQuery, searchHref } from './navigation.js'
 import { esc } from './util.js'
 
+import { Discover } from './collection.js'
 const routes = [
+  { re: /^#\/discover$/, view: Discover },
   { re: /^#\/$/, view: HomeView },
   { re: /^#\/folder\/([A-Za-z0-9_-]+)$/, view: FolderView },
   { re: /^#\/search$/, view: SearchView },
